@@ -46,5 +46,16 @@ jobs:
       - name: Run node tests on the built artifact
         run: npm test
 
-      - name: Publish to npm
-        run: npm publish --access public
+      # Idempotent: a re-dispatch (or a re-run after a partial failure)
+      # must go green, not red - npm refuses republished versions
+      # (run 45808011216). The registry view can lag minutes behind a
+      # fresh publish, so this guard protects duplicate DISPATCHES,
+      # not sub-minute re-runs.
+      - name: Publish to npm (no-op when the version is already live)
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if npm view "teptris@$VERSION" version > /dev/null 2>&1; then
+            echo "teptris@$VERSION is already published - nothing to do"
+          else
+            npm publish --access public
+          fi
