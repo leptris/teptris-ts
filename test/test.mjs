@@ -40,6 +40,20 @@ test("errors carry message + line/column", () => {
   assert.throws(() => loads("bogus =\n"), (e) => e instanceof Error && e.line >= 1);
 });
 
+test("errors carry the E5 byte-offset span", () => {
+  assert.throws(() => loads("a = 1\nb = ?\n"), (e) => {
+    assert.equal(e.line, 2);
+    assert.equal(e.column, 5);
+    assert.deepEqual(e.span, [10, 10]);
+    return true;
+  });
+  assert.throws(() => loads("x = ["), (e) => {
+    assert.equal(e.span.length, 2);
+    assert.equal(e.span[0], e.span[1]);
+    return true;
+  });
+});
+
 test("dump round-trips through the builder", () => {
   const src = 'name = "rt"\nport = 8080\nratio = 0.25\non = false\n' +
               'o = 1979-05-27T07:32:00-07:00\n' +
