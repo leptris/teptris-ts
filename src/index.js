@@ -199,6 +199,8 @@ export function initApi(mod) {
         message: UTF8ToString(mod._teptris_wasm_last_error()),
         line: mod._teptris_wasm_last_error_line(),
         column: mod._teptris_wasm_last_error_column(),
+        start: mod._teptris_wasm_last_error_start_offset(),
+        end: mod._teptris_wasm_last_error_end_offset(),
         status: st,
       };
     }
@@ -208,6 +210,7 @@ export function initApi(mod) {
         `${error.message} (line ${error.line}, column ${error.column})`);
       e.line = error.line;
       e.column = error.column;
+      e.span = [error.start, error.end];
       throw e;
     }
     return value;
@@ -566,6 +569,8 @@ export function initApi(mod) {
         `${mod._teptris_wasm_last_error_column()})`);
       e.line = mod._teptris_wasm_last_error_line();
       e.column = mod._teptris_wasm_last_error_column();
+      e.span = [mod._teptris_wasm_last_error_start_offset(),
+                mod._teptris_wasm_last_error_end_offset()];
       throw e;
     }
     docHeld = true;
@@ -594,6 +599,8 @@ export function initApi(mod) {
     const e = new Error(UTF8ToString(mod._teptris_wasm_last_error()));
     e.line = mod._teptris_wasm_last_error_line();
     e.column = mod._teptris_wasm_last_error_column();
+    e.span = [mod._teptris_wasm_last_error_start_offset(),
+              mod._teptris_wasm_last_error_end_offset()];
     return e;
   }
 

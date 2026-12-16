@@ -23,10 +23,13 @@ export interface TomlTable {
   [key: string]: TomlValue;
 }
 
-/** Parse errors carry the engine's line/column (1-based). */
+/** Parse errors carry the engine's line/column (1-based) and the
+ *  byte-offset span [start, end] of the offending position (point
+ *  spans carry start == end). */
 export interface TeptrisError extends Error {
   line: number;
   column: number;
+  span: [number, number];
 }
 
 export interface TeptrisApi {

@@ -17,6 +17,17 @@ static size_t g_json_len;
 static char last_error[256];
 static int last_error_line;
 static int last_error_column;
+static int last_error_start_offset;
+static int last_error_end_offset;
+
+static void set_last_error_from(const teptris_error *e)
+{
+    snprintf(last_error, sizeof last_error, "%s", e->message);
+    last_error_line = (int)e->line;
+    last_error_column = (int)e->column;
+    last_error_start_offset = (int)e->start_offset;
+    last_error_end_offset = (int)e->end_offset;
+}
 
 EMSCRIPTEN_KEEPALIVE
 int teptris_wasm_load(const char *data, size_t len) {
@@ -26,14 +37,14 @@ int teptris_wasm_load(const char *data, size_t len) {
         if (doc != NULL) {
             /* read the error BEFORE the free - it points into the doc */
             const teptris_error *e = teptris_document_error(doc);
-            snprintf(last_error, sizeof last_error, "%s", e->message);
-            last_error_line = (int)e->line;
-            last_error_column = (int)e->column;
+            set_last_error_from(e);
             teptris_document_free(doc);
         } else {
             snprintf(last_error, sizeof last_error, "parse failed");
             last_error_line = 0;
             last_error_column = 0;
+            last_error_start_offset = 0;
+            last_error_end_offset = 0;
         }
         return (int)st;
     }
@@ -50,6 +61,12 @@ int teptris_wasm_last_error_line(void) { return last_error_line; }
 
 EMSCRIPTEN_KEEPALIVE
 int teptris_wasm_last_error_column(void) { return last_error_column; }
+
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_last_error_start_offset(void) { return last_error_start_offset; }
+
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_last_error_end_offset(void) { return last_error_end_offset; }
 
 EMSCRIPTEN_KEEPALIVE
 const char *teptris_wasm_json(void) { return g_json; }
@@ -169,12 +186,12 @@ int teptris_wasm_load_doc(const char *data, size_t len) {
         free(input);
         if (doc != NULL) {
             const teptris_error *e = teptris_document_error(doc);
-            snprintf(last_error, sizeof last_error, "%s", e->message);
-            last_error_line = (int)e->line;
-            last_error_column = (int)e->column;
+            set_last_error_from(e);
             teptris_document_free(doc);
         } else {
             snprintf(last_error, sizeof last_error, "parse failed");
+            last_error_start_offset = 0;
+            last_error_end_offset = 0;
         }
         return (int)st;
     }
@@ -639,12 +656,12 @@ int teptris_wasm_plan_walk(void *plan, const char *data, size_t len) {
     if (st != TEPTRIS_OK || doc == NULL) {
         if (doc != NULL) {
             const teptris_error *e = teptris_document_error(doc);
-            snprintf(last_error, sizeof last_error, "%s", e->message);
-            last_error_line = (int)e->line;
-            last_error_column = (int)e->column;
+            set_last_error_from(e);
             teptris_document_free(doc);
         } else {
             snprintf(last_error, sizeof last_error, "parse failed");
+            last_error_start_offset = 0;
+            last_error_end_offset = 0;
         }
         return (int)st;
     }
