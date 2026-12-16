@@ -326,9 +326,14 @@ export function initApi(mod) {
       // exactly this) - ONE growth check for key + value together,
       // wkey inlined, direct DataView writes. The profiled dump cost
       // was 91% JS walk: per-byte closure calls dominated.
-      if (k !== null && typeof v === "number" && !Object.is(v, -0) &&
-          Number.isInteger(v) && v >= -I64_BOUND && v < I64_BOUND) {
-        ensure(4 + k.length * 3 + 8);
+      if (k !== null && typeof v === "number") {
+        /* keyed number: int OR float in one growth check — the flat
+         * shapes (scalar_int AND scalar_float) are exactly this, and
+         * the float side was paying wkey/byte/f64 closure hops plus
+         * the generic type cascade per key */
+        const isInt = !Object.is(v, -0) && Number.isInteger(v) &&
+          v >= -I64_BOUND && v < I64_BOUND;
+        ensure(4 + k.length * 3 + 9);
         buf[n++] = 1; /* the KEY op */
         let ascii = true;
         for (let i = 0; i < k.length; i++) {
@@ -342,12 +347,17 @@ export function initApi(mod) {
           const { written } = utf8enc.encodeInto(k, buf.subarray(n + 1));
           buf[n] = written; n += 1 + written;
         }
-        buf[n++] = 3;
-        if (v >= -2147483648 && v <= 2147483647) {
-          dv.setInt32(n, v, true);
-          dv.setInt32(n + 4, v < 0 ? -1 : 0, true);
+        if (isInt) {
+          buf[n++] = 3;
+          if (v >= -2147483648 && v <= 2147483647) {
+            dv.setInt32(n, v, true);
+            dv.setInt32(n + 4, v < 0 ? -1 : 0, true);
+          } else {
+            dv.setBigInt64(n, BigInt(v), true);
+          }
         } else {
-          dv.setBigInt64(n, BigInt(v), true);
+          buf[n++] = 4;
+          dv.setFloat64(n, v, true);
         }
         n += 8;
         return;
@@ -491,7 +501,7 @@ export function initApi(mod) {
             byte(0x0C);
           } else {
             byte(0x09);
-            for (const el of v) arrayVal(el);
+            for (let ai = 0; ai < v.length; ai++) arrayVal(v[ai]);
             byte(0x0C);
           }
         } else {
@@ -503,12 +513,34 @@ export function initApi(mod) {
       } finally { depth--; }
     };
     const arrayVal = (el) => {
+      const at = typeof el;
+      if (at === "number") {
+        /* array elements carry no key: the mega-array shape writes
+         * the op + 8 bytes directly instead of the scalar cascade */
+        ensure(9);
+        if (!Object.is(el, -0) && Number.isInteger(el) &&
+            el >= -I64_BOUND && el < I64_BOUND) {
+          buf[n++] = 3;
+          if (el >= -2147483648 && el <= 2147483647) {
+            dv.setInt32(n, el, true);
+            dv.setInt32(n + 4, el < 0 ? -1 : 0, true);
+          } else {
+            dv.setBigInt64(n, BigInt(el), true);
+          }
+        } else {
+          buf[n++] = 4;
+          dv.setFloat64(n, el, true);
+        }
+        n += 8;
+        return;
+      }
+      if (at === "boolean") { ensure(1); buf[n++] = el ? 6 : 5; return; }
       if (isScalar(el)) { scalar(null, el); return; }
       if (Array.isArray(el)) {
         if (++depth > 512) throw new Error("nesting too deep (> 512)");
         try {
         byte(0x09);
-        for (const x of el) arrayVal(x);
+        for (let ai = 0; ai < el.length; ai++) arrayVal(el[ai]);
         byte(0x0C);
         } finally { depth--; }
         return;
