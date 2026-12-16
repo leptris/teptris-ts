@@ -123,3 +123,4 @@ jobs:
           ENGINESRC: ${{ github.workspace }}/teptris-engine/src
       - run: python3 teptris-engine/scripts/gen_bench_corpus.py corpus
       - run: node benchmark/js_tier.mjs corpus 20
+      - run: node benchmark/native_tier.mjs corpus 40
