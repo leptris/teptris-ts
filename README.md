@@ -24,7 +24,7 @@ teptris.engineVersion();              // → the libteptris inside
 
 TypeScript ships first-class: `src/index.d.ts` types the full surface
 (`init`, `TeptrisApi`, `TomlTable`, `TeptrisError` with
-`line`/`column`) — strict `tsc` consumers are part of the test suite.
+`line`/`column` and the byte-offset `span`) — strict `tsc` consumers are part of the test suite.
 For custom instantiation (bundler-managed wasm loading), `initApi(mod)`
 wraps an already-instantiated emscripten module.
 
@@ -33,22 +33,25 @@ real numbers, booleans, RFC 3339 datetime strings, non-finite floats
 as `null`. `dump` emits canonical TOML through the builder; `dumpJson`
 emits the same tree as natural JSON — the string a host hands straight
 to JSON consumers, and the engine's fastest emit mode. Errors carry
-`message`/`line`/`column`.
+`message`/`line`/`column` and the byte-offset `span` (E5).
 
 ## Performance (JS tier)
 
-Best-of-40 on darwin/arm64, node 24, over the engine bench corpus
-(`benchmark/js_tier.mjs` — runs in CI as a report-only lane):
+Best-of-20 on GitHub Actions ubuntu-26.04 (Node 22.23.5), 2026-12-16,
+engine v0.3.38, over the engine bench corpus (`benchmark/js_tier.mjs`
+— runs in CI as a report-only lane):
 
-- **vs @iarna/toml** (the ecosystem's long-standing standard): 2–4×
-  faster on loads — and it rejects two corpus shapes outright (it
-  still enforces a pre-1.0 single-type-array rule; the corpus is
-  legal TOML 1.0).
-- **vs smol-toml** (the modern fast pure-JS parser): roughly parity
-  — teptris wins the datetime-heavy shapes (1.5×) and deep tables;
-  smol wins scalar-string-heavy inputs, where the wasm→JS bridge
-  (natural-JSON emit + `JSON.parse`) prices every string.
-- **dumpJson vs `JSON.stringify`**: the native baseline is 3–6×
+- **vs @iarna/toml** (the ecosystem's long-standing standard):
+  3.6–6.6× faster on the loads it accepts and 3.2–5.0× on the dumps
+  it accepts — it rejects array-heavy and mixed loads (pre-1.0
+  single-type-array rule) and array-heavy dumps.
+- **vs smol-toml** (the modern fast pure-JS parser): ahead on all
+  nine load shapes (1.7–3.6×) and all nine dump shapes (1.03–2.4×;
+  the closest are scalar-string 1.03×, scalar-float 1.06× and
+  array-heavy 1.12×).
+- **native roundtrip (loadsDoc + dumpDoc, staying in C)**: wins all
+  nine shapes, 4.3–17.4× smol-toml's parse+stringify (best-of-40).
+- **dumpJson vs `JSON.stringify`**: the native baseline is 1.8–7.3×
   faster — same verdict as the ruby/python tiers. The API's value is
   the one-pass TOML→JSON contract, not beating the platform's JSON.
 
