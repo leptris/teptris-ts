@@ -501,7 +501,32 @@ export function initApi(mod) {
             byte(0x0C);
           } else {
             byte(0x09);
-            for (let ai = 0; ai < v.length; ai++) arrayVal(v[ai]);
+            for (let ai = 0; ai < v.length; ai++) {
+              const el = v[ai];
+              const et = typeof el;
+              if (et === "number") {
+                if (n + 9 > buf.length) ensure(9);
+                if (!Object.is(el, -0) && Number.isInteger(el) &&
+                    el >= -I64_BOUND && el < I64_BOUND) {
+                  buf[n++] = 3;
+                  if (el >= -2147483648 && el <= 2147483647) {
+                    dv.setInt32(n, el, true);
+                    dv.setInt32(n + 4, el < 0 ? -1 : 0, true);
+                  } else {
+                    dv.setBigInt64(n, BigInt(el), true);
+                  }
+                } else {
+                  buf[n++] = 4;
+                  dv.setFloat64(n, el, true);
+                }
+                n += 8;
+              } else if (et === "boolean") {
+                if (n + 1 > buf.length) ensure(1);
+                buf[n++] = el ? 6 : 5;
+              } else {
+                arrayVal(el);
+              }
+            }
             byte(0x0C);
           }
         } else {
@@ -540,7 +565,32 @@ export function initApi(mod) {
         if (++depth > 512) throw new Error("nesting too deep (> 512)");
         try {
         byte(0x09);
-        for (let ai = 0; ai < el.length; ai++) arrayVal(el[ai]);
+        for (let ai = 0; ai < el.length; ai++) {
+          const x = el[ai];
+          const xt = typeof x;
+          if (xt === "number") {
+            if (n + 9 > buf.length) ensure(9);
+            if (!Object.is(x, -0) && Number.isInteger(x) &&
+                x >= -I64_BOUND && x < I64_BOUND) {
+              buf[n++] = 3;
+              if (x >= -2147483648 && x <= 2147483647) {
+                dv.setInt32(n, x, true);
+                dv.setInt32(n + 4, x < 0 ? -1 : 0, true);
+              } else {
+                dv.setBigInt64(n, BigInt(x), true);
+              }
+            } else {
+              buf[n++] = 4;
+              dv.setFloat64(n, x, true);
+            }
+            n += 8;
+          } else if (xt === "boolean") {
+            if (n + 1 > buf.length) ensure(1);
+            buf[n++] = x ? 6 : 5;
+          } else {
+            arrayVal(x);
+          }
+        }
         byte(0x0C);
         } finally { depth--; }
         return;
