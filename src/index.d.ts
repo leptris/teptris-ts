@@ -32,6 +32,17 @@ export interface TeptrisError extends Error {
   span: [number, number];
 }
 
+/** Options for loads(). */
+export interface LoadOptions {
+  /** Take the engine's strict TOML 1.0 grammar mode: reject the
+   *  constructs TOML 1.1 legalized (\e and \xNN escapes, optional
+   *  seconds in times, newlines/comments/trailing commas inside
+   *  inline tables) so an accepted document is portable to a TOML
+   *  1.0-only parser. Default false: the permissive TOML 1.1
+   *  superset. */
+  strictToml10?: boolean;
+}
+
 export interface TeptrisApi {
   /** Parse TOML into a JS object (natural-JSON view: real numbers,
    *  booleans, RFC 3339 datetime strings, non-finite floats as
@@ -49,7 +60,7 @@ export interface TeptrisApi {
    *  (py/ruby/rs keep it; their loads carry typed values). Nesting
    *  past the engine's 512 ceiling dumps with a named
    *  'nesting too deep' error. */
-  loads(toml: string): TomlTable;
+  loads(toml: string, options?: LoadOptions): TomlTable;
 
   /** Serialize a table to canonical TOML via the engine builder.
    *  RFC 3339 strings re-enter as datetimes. Throws TypeError for

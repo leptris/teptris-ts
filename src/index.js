@@ -181,12 +181,14 @@ import createModule from "../dist/teptris.mjs";
 export function initApi(mod) {
   const { UTF8ToString, stringToUTF8, lengthBytesUTF8 } = mod;
 
-  function loads(toml) {
+  function loads(toml, options) {
     if (typeof toml !== "string") {
       throw new TypeError("loads expects a string");
     }
+    const strict = !!(options && options.strictToml10);
     const { ptr, len } = cstrLen(mod, toml);
-    const st = mod._teptris_wasm_load(ptr, len);
+    const st = strict ? mod._teptris_wasm_load_ex(ptr, len, 1)
+                      : mod._teptris_wasm_load(ptr, len);
     let value = null, error = null;
     if (st === 0) {
       const jptr = mod._teptris_wasm_json();
