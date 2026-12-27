@@ -29,10 +29,7 @@ static void set_last_error_from(const teptris_error *e)
     last_error_end_offset = (int)e->end_offset;
 }
 
-EMSCRIPTEN_KEEPALIVE
-int teptris_wasm_load(const char *data, size_t len) {
-    teptris_document *doc = NULL;
-    teptris_status st = teptris_parse(data, len, NULL, &doc);
+static int finish_load(teptris_document *doc, teptris_status st) {
     if (st != TEPTRIS_OK || doc == NULL) {
         if (doc != NULL) {
             /* read the error BEFORE the free - it points into the doc */
@@ -51,6 +48,25 @@ int teptris_wasm_load(const char *data, size_t len) {
     st = teptris_document_emit_json_natural(doc, &g_json, &g_json_len);
     teptris_document_free(doc);
     return (int)st;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_load(const char *data, size_t len) {
+    teptris_document *doc = NULL;
+    teptris_status st = teptris_parse(data, len, NULL, &doc);
+    return finish_load(doc, st);
+}
+
+/* load with teptris_options.flags (TEPTRIS_OPT_STRICT_TOML_1_0 = 1):
+ * the strict TOML 1.0 grammar mode. */
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_load_ex(const char *data, size_t len, int flags) {
+    teptris_document *doc = NULL;
+    teptris_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = (uint32_t)flags;
+    teptris_status st = teptris_parse(data, len, &opts, &doc);
+    return finish_load(doc, st);
 }
 
 EMSCRIPTEN_KEEPALIVE

@@ -619,3 +619,16 @@ test("unicode property escapes (engine 0.3.24)", () => {
   assert.equal(neg.validate("k = '123'\n").length, 0);
   assert.equal(engineVersion(), "0.3.39");
 });
+
+test("strict TOML 1.0 mode (engine 0.3.40)", () => {
+  assert.equal(loads('s = "\\e"\n').s.length, 1);
+  assert.ok(loads("t = 07:32\n").t);
+  assert.deepEqual(loads("x = { a = 1, }\n"), { x: { a: 1 } });
+  for (const src of ['s = "\\e"\n', 's = "\\x41"\n', "t = 07:32\n",
+                     "x = { a = 1, }\n", "x = { a = 1,\n  b = 2 }\n"]) {
+    assert.throws(() => loads(src, { strictToml10: true }),
+                  (e) => e instanceof Error && e.line >= 1);
+  }
+  assert.deepEqual(loads("a = 1\n[t]\nb = 2\n", { strictToml10: true }),
+                   { a: 1, t: { b: 2 } });
+});
