@@ -589,7 +589,7 @@ test("vendored metaschemas resolve in memory (engine 0.3.23)", () => {
   );
   assert.equal(d7.validate('description = "d"\n').length, 0);
 
-  assert.equal(engineVersion(), "0.3.39");
+  assert.equal(engineVersion(), "0.3.40");
 });
 
 test("dialect-gated formats (engine 0.3.26)", () => {
@@ -617,7 +617,7 @@ test("unicode property escapes (engine 0.3.24)", () => {
     '{"properties":{"k":{"pattern":"^\\\\P{Letter}+$"}}}'
   );
   assert.equal(neg.validate("k = '123'\n").length, 0);
-  assert.equal(engineVersion(), "0.3.39");
+  assert.equal(engineVersion(), "0.3.40");
 });
 
 test("strict TOML 1.0 mode (engine 0.3.40)", () => {
