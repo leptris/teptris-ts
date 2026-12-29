@@ -19,7 +19,21 @@ teptris.dumpJson(obj);                // → natural JSON string
 teptris.edit(src, "serve.port", "9090"); // → the file with ONE value rewritten
 const schema = teptris.compileSchema('{"properties":{"port":{"type":"integer"}}}');
 schema.validate('port = "x"');        // → [{"path","schemaPath","message"}]; [] = valid
+teptris.validate("a = 1\nb =\n");     // → every parse error [{status,line,column,message,span}]; [] = valid
 teptris.engineVersion();              // → the libteptris inside
+```
+
+Tooling face on the retained document (`loadsDoc`, engine 0.3.40/0.3.41):
+
+```js
+const doc = teptris.loadsDoc(src);    // retained engine document (single slot)
+doc.sourcemap();                      // → [{kind,start,end,line,column,key,keyStart,keyEnd,valueStart,valueEnd}]
+doc.span("serve.port");               // → [valueStart, valueEnd] | null
+doc.setValue("serve.port", "9090");   // CST edit: only the value's bytes move
+doc.tableSet("serve", "host", "'x'"); // set or insert a key in a table ("" = root)
+doc.tableRemove("serve", "port");     // remove a key (its whole line goes)
+doc.arrayAppend("serve.hosts", "'y'");// append one array element
+doc.emitPreserving();                 // → the original bytes with only the edits
 ```
 
 TypeScript ships first-class: `src/index.d.ts` types the full surface
@@ -34,6 +48,34 @@ as `null`. `dump` emits canonical TOML through the builder; `dumpJson`
 emits the same tree as natural JSON — the string a host hands straight
 to JSON consumers, and the engine's fastest emit mode. Errors carry
 `message`/`line`/`column` and the byte-offset `span` (E5).
+
+**Tooling surface (engine 0.3.40/0.3.41):**
+
+- **Source-map spans** (`doc.sourcemap()`, `doc.span(path)`) — byte-exact
+  statement spans over the retained document's source: one entry per
+  key/value line, `[table]` / `[[array-of-tables]]` header and comment
+  (full-line or trailing), in source order, with 1-based line/column and
+  the key/value byte spans. `doc.span(path)` resolves a dotted path to
+  its value span under the same textual path rules as `edit()`.
+- **Multi-error diagnostics** (`validate(toml)`) — every error the
+  statement-recovery pass confirms, in source order, as
+  `{status,line,column,message,span}`; `[]` for a valid document.
+  `loads`/`loadsDoc` keep throwing the first error.
+- **CST format-preserving edits** on the `loadsDoc` handle — `setValue`,
+  `tableSet`, `tableRemove`, `arrayAppend` mutate the DOM and mark what
+  changed; `emitPreserving()` writes the original bytes back for every
+  statement a mutator did not touch (comments, blank lines, indentation,
+  spacing around `=`, trailing comments and CRLF endings survive). Paths
+  are dotted TOML key components (bare or quoted — `"a.b"`, `'k'`) from
+  the document root; the empty string `""` addresses the root table for
+  `tableSet`/`tableRemove`. A rejected edit (bad value text, a section
+  target, a missing path) throws an `Error` with `.status` and leaves the
+  document untouched. `[[array-of-tables]]` elements are not addressed by
+  path (a path resolving to an array is a section for the value/table
+  ops and is rejected by `arrayAppend`).
+
+The handle is single-slot: a later `loadsDoc` replaces the held document
+and invalidates the earlier handle.
 
 ## Performance (JS tier)
 

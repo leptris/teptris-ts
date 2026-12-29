@@ -177,6 +177,8 @@ static teptris_document *g_doc;
 /* the doc's keys/values are VIEWS into its parse input - the input
  * buffer must live as long as the retained document */
 static char *g_doc_input;
+/* the CST is built lazily on the first mutator call (ensure_cst) */
+static int g_cst_ready;
 
 EMSCRIPTEN_KEEPALIVE
 int teptris_wasm_load_doc(const char *data, size_t len) {
@@ -184,6 +186,7 @@ int teptris_wasm_load_doc(const char *data, size_t len) {
         teptris_document_free(g_doc);
         g_doc = NULL;
     }
+    g_cst_ready = 0;
     if (g_doc_input != NULL) {
         free(g_doc_input);
         g_doc_input = NULL;
@@ -234,6 +237,629 @@ int teptris_wasm_dump_doc(void) {
     /* no free(g_toml) here: the JS readOut() frees the pointer it
      * read (the builder_finish convention) - freeing it here too is a
      * double free */
+    g_toml = buf;
+    g_toml_len = len;
+    return 0;
+}
+
+/* ---- source map, diagnostics, CST edits (engine 0.3.40/0.3.41) ----
+ * teptris-ts#80 (source-map spans), #81 (multi-error diagnostics) and
+ * #82 (format-preserving CST edits) over the retained document. The
+ * JSON/string handbacks ride g_json / g_toml like the rest of the
+ * surface. */
+
+/* a growable string buffer for the JSON answers (the jbuf helper) */
+typedef struct jbuf {
+    char *p;
+    size_t len, cap;
+    int oom;
+} jbuf;
+
+static void jb_reserve(jbuf *b, size_t k)
+{
+    if (b->oom || b->len + k <= b->cap) {
+        return;
+    }
+    size_t cap = b->cap ? b->cap : 256;
+    while (cap < b->len + k) {
+        cap *= 2;
+    }
+    char *np = realloc(b->p, cap);
+    if (np == NULL) {
+        b->oom = 1;
+        return;
+    }
+    b->p = np;
+    b->cap = cap;
+}
+
+static void jb_putn(jbuf *b, const char *s, size_t n)
+{
+    jb_reserve(b, n);
+    if (b->oom) {
+        return;
+    }
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+}
+
+static void jb_puts(jbuf *b, const char *s) { jb_putn(b, s, strlen(s)); }
+
+static void jb_num(jbuf *b, size_t v)
+{
+    char tmp[32];
+    int n = snprintf(tmp, sizeof tmp, "%zu", v);
+    if (n > 0) {
+        jb_putn(b, tmp, (size_t)n);
+    }
+}
+
+static void jb_int(jbuf *b, int v)
+{
+    char tmp[32];
+    int n = snprintf(tmp, sizeof tmp, "%d", v);
+    if (n > 0) {
+        jb_putn(b, tmp, (size_t)n);
+    }
+}
+
+/* a JSON string with the required escapes; NULL -> null */
+static void jb_jstr(jbuf *b, const char *s, size_t n)
+{
+    if (s == NULL) {
+        jb_puts(b, "null");
+        return;
+    }
+    jb_putn(b, "\"", 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+        case '"': jb_puts(b, "\\\""); break;
+        case '\\': jb_puts(b, "\\\\"); break;
+        case '\b': jb_puts(b, "\\b"); break;
+        case '\f': jb_puts(b, "\\f"); break;
+        case '\n': jb_puts(b, "\\n"); break;
+        case '\r': jb_puts(b, "\\r"); break;
+        case '\t': jb_puts(b, "\\t"); break;
+        default:
+            if (c < 0x20) {
+                char esc[8];
+                snprintf(esc, sizeof esc, "\\u%04x", (unsigned)c);
+                jb_puts(b, esc);
+            } else {
+                jb_putn(b, (const char *)&s[i], 1);
+            }
+        }
+    }
+    jb_putn(b, "\"", 1);
+}
+
+/* hand a jbuf to the JS side through the g_json channel */
+static int jb_handback_json(jbuf *b)
+{
+    jb_putn(b, "\0", 1); /* NUL for any C-string reader; length excludes it */
+    if (b->oom) {
+        free(b->p);
+        snprintf(last_error, sizeof last_error, "out of memory");
+        return (int)TEPTRIS_ERR_ALLOC;
+    }
+    g_json = b->p;
+    g_json_len = b->len - 1;
+    return 0;
+}
+
+/* Doc#sourcemap (teptris-ts#80): the byte-exact statement spans of the
+ * retained document's source as a JSON array, one object per statement
+ * in source order. */
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_doc_sourcemap(void)
+{
+    if (g_doc == NULL) {
+        snprintf(last_error, sizeof last_error,
+                 "no retained document (loadsDoc first)");
+        return (int)TEPTRIS_ERR_STATE;
+    }
+    teptris_sourcemap *m = teptris_document_sourcemap(g_doc);
+    if (m == NULL) {
+        snprintf(last_error, sizeof last_error, "source map unavailable");
+        return (int)TEPTRIS_ERR_STATE;
+    }
+    size_t n = teptris_sourcemap_count(m);
+    jbuf b = {0};
+    jb_puts(&b, "[");
+    for (size_t i = 0; i < n; i++) {
+        teptris_span_entry e;
+        if (teptris_sourcemap_get(m, i, &e) != TEPTRIS_OK) {
+            break;
+        }
+        if (i > 0) {
+            jb_puts(&b, ",");
+        }
+        const char *kind = "comment";
+        switch (e.kind) {
+        case TEPTRIS_SPAN_KEYVALUE: kind = "keyvalue"; break;
+        case TEPTRIS_SPAN_TABLE: kind = "table"; break;
+        case TEPTRIS_SPAN_TABLE_ARRAY: kind = "tableArray"; break;
+        case TEPTRIS_SPAN_COMMENT: kind = "comment"; break;
+        }
+        jb_puts(&b, "{\"kind\":\"");
+        jb_puts(&b, kind);
+        jb_puts(&b, "\",\"start\":");
+        jb_num(&b, e.start_offset);
+        jb_puts(&b, ",\"end\":");
+        jb_num(&b, e.end_offset);
+        jb_puts(&b, ",\"line\":");
+        jb_num(&b, e.line);
+        jb_puts(&b, ",\"column\":");
+        jb_num(&b, e.column);
+        jb_puts(&b, ",\"key\":");
+        jb_jstr(&b, e.key, e.key == NULL ? 0 : e.key_len);
+        jb_puts(&b, ",\"keyStart\":");
+        jb_num(&b, e.key_start);
+        jb_puts(&b, ",\"keyEnd\":");
+        jb_num(&b, e.key_end);
+        jb_puts(&b, ",\"valueStart\":");
+        jb_num(&b, e.value_start);
+        jb_puts(&b, ",\"valueEnd\":");
+        jb_num(&b, e.value_end);
+        jb_puts(&b, "}");
+    }
+    jb_puts(&b, "]");
+    teptris_sourcemap_free(m);
+    return jb_handback_json(&b);
+}
+
+/* Doc#span(path) (teptris-ts#80): the [value_start, value_end] byte
+ * span of the statement a dotted path resolves to, or TEPTRIS_ERR_STATE
+ * when no statement matches. JSON "[start,end]" on success. */
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_doc_span(const char *path, size_t path_len)
+{
+    if (g_doc == NULL) {
+        snprintf(last_error, sizeof last_error,
+                 "no retained document (loadsDoc first)");
+        return (int)TEPTRIS_ERR_STATE;
+    }
+    teptris_sourcemap *m = teptris_document_sourcemap(g_doc);
+    if (m == NULL) {
+        snprintf(last_error, sizeof last_error, "source map unavailable");
+        return (int)TEPTRIS_ERR_STATE;
+    }
+    teptris_span_entry e;
+    teptris_status st = teptris_sourcemap_find(m, path, path_len, &e);
+    teptris_sourcemap_free(m);
+    if (st != TEPTRIS_OK) {
+        return (int)st;
+    }
+    jbuf b = {0};
+    jb_puts(&b, "[");
+    jb_num(&b, e.value_start);
+    jb_puts(&b, ",");
+    jb_num(&b, e.value_end);
+    jb_puts(&b, "]");
+    return jb_handback_json(&b);
+}
+
+/* validate(toml) (teptris-ts#81): the multi-error recovery pass as a
+ * JSON array of {status, line, column, message, span:[start,end]}, in
+ * source order. Returns 0 after handing the list back (even when it is
+ * non-empty); nonzero only on an internal failure (out of memory). */
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_validate(const char *data, size_t len)
+{
+    teptris_diagnostics *d = NULL;
+    teptris_status st = teptris_parse_diagnostics(data, len, NULL, &d);
+    (void)st;
+    if (d == NULL) {
+        snprintf(last_error, sizeof last_error, "out of memory");
+        return (int)TEPTRIS_ERR_ALLOC;
+    }
+    size_t n = teptris_diagnostics_count(d);
+    jbuf b = {0};
+    jb_puts(&b, "[");
+    for (size_t i = 0; i < n; i++) {
+        const teptris_error *e = teptris_diagnostics_at(d, i);
+        if (e == NULL) {
+            break;
+        }
+        if (i > 0) {
+            jb_puts(&b, ",");
+        }
+        jb_puts(&b, "{\"status\":");
+        jb_int(&b, (int)e->status);
+        jb_puts(&b, ",\"line\":");
+        jb_num(&b, e->line);
+        jb_puts(&b, ",\"column\":");
+        jb_num(&b, e->column);
+        jb_puts(&b, ",\"message\":");
+        jb_jstr(&b, e->message, e->message == NULL ? 0 : strlen(e->message));
+        jb_puts(&b, ",\"span\":[");
+        jb_num(&b, e->start_offset);
+        jb_puts(&b, ",");
+        jb_num(&b, e->end_offset);
+        jb_puts(&b, "]}");
+    }
+    jb_puts(&b, "]");
+    teptris_diagnostics_free(d);
+    return jb_handback_json(&b);
+}
+
+/* ---- CST mutation (teptris-ts#82, engine issue #252) ---------------
+ * The engine mutators take node pointers; this side resolves a dotted
+ * key path (bare and quoted TOML key components) from the document
+ * root by walking teptris_node_table_get. An empty path addresses the
+ * root table. */
+
+static int path_hex(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+/* encode one Unicode scalar as UTF-8; returns the byte count or 0 */
+static int path_utf8(uint32_t cp, char *out)
+{
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    if (cp <= 0x10FFFF) {
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+        return 4;
+    }
+    return 0;
+}
+
+/* Decode a dotted key path into component views. `buf` receives the
+ * decoded key bytes (at least len bytes); `parts` receives up to len
+ * component views. Returns the component count, or -1 on malformed
+ * path syntax. TOML key rules: bare keys ([A-Za-z0-9_-]), basic quoted
+ * strings with escapes, literal quoted strings; whitespace around
+ * dots is allowed. */
+static int path_split(const char *path, size_t len, char *buf,
+                      teptris_view *parts)
+{
+    size_t i = 0, o = 0, np = 0;
+    int expect_key = 1;
+    while (i < len) {
+        while (i < len && (path[i] == ' ' || path[i] == '\t')) {
+            i++;
+        }
+        if (i >= len) {
+            break;
+        }
+        if (path[i] == '.') {
+            if (expect_key) {
+                return -1;
+            }
+            expect_key = 1;
+            i++;
+            continue;
+        }
+        if (!expect_key) {
+            return -1;
+        }
+        size_t start = o;
+        if (path[i] == '"') {
+            i++;
+            int closed = 0;
+            while (i < len) {
+                char c = path[i];
+                if (c == '"') {
+                    i++;
+                    closed = 1;
+                    break;
+                }
+                if (c != '\\') {
+                    buf[o++] = c;
+                    i++;
+                    continue;
+                }
+                i++;
+                if (i >= len) {
+                    return -1;
+                }
+                char e = path[i++];
+                switch (e) {
+                case 'b': buf[o++] = '\b'; break;
+                case 't': buf[o++] = '\t'; break;
+                case 'n': buf[o++] = '\n'; break;
+                case 'f': buf[o++] = '\f'; break;
+                case 'r': buf[o++] = '\r'; break;
+                case '"': buf[o++] = '"'; break;
+                case '\\': buf[o++] = '\\'; break;
+                case 'e': buf[o++] = 0x1b; break;
+                case 'x':
+                case 'u':
+                case 'U': {
+                    int digits = e == 'x' ? 2 : (e == 'u' ? 4 : 8);
+                    uint32_t cp = 0;
+                    for (int k = 0; k < digits; k++) {
+                        if (i >= len) {
+                            return -1;
+                        }
+                        int h = path_hex(path[i++]);
+                        if (h < 0) {
+                            return -1;
+                        }
+                        cp = (cp << 4) | (uint32_t)h;
+                    }
+                    if (e == 'x') {
+                        buf[o++] = (char)cp;
+                    } else {
+                        int n = path_utf8(cp, buf + o);
+                        if (n == 0) {
+                            return -1;
+                        }
+                        o += (size_t)n;
+                    }
+                    break;
+                }
+                default:
+                    return -1;
+                }
+            }
+            if (!closed) {
+                return -1;
+            }
+        } else if (path[i] == '\'') {
+            i++;
+            int closed = 0;
+            while (i < len) {
+                if (path[i] == '\'') {
+                    i++;
+                    closed = 1;
+                    break;
+                }
+                buf[o++] = path[i++];
+            }
+            if (!closed) {
+                return -1;
+            }
+        } else {
+            size_t b0 = i;
+            while (i < len) {
+                unsigned char c = (unsigned char)path[i];
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+                    buf[o++] = (char)c;
+                    i++;
+                } else {
+                    break;
+                }
+            }
+            if (i == b0) {
+                return -1;
+            }
+        }
+        parts[np].ptr = buf + start;
+        parts[np].len = o - start;
+        np++;
+        expect_key = 0;
+    }
+    if (expect_key && np > 0) {
+        return -1;
+    }
+    return (int)np;
+}
+
+/* Resolve a dotted key path from the document root. On success returns
+ * the node and leaves *err TEPTRIS_OK; a missing member or a
+ * non-table traversal sets *err TEPTRIS_ERR_STATE; malformed path
+ * syntax sets TEPTRIS_ERR_ARG; allocation failure TEPTRIS_ERR_ALLOC. */
+static const teptris_node *doc_resolve_path(const teptris_document *doc,
+                                            const char *path, size_t len,
+                                            teptris_status *err)
+{
+    *err = TEPTRIS_OK;
+    const teptris_node *n = teptris_document_root(doc);
+    if (n == NULL) {
+        *err = TEPTRIS_ERR_STATE;
+        return NULL;
+    }
+    if (len == 0) {
+        return n; /* the root table */
+    }
+    char *buf = malloc(len);
+    teptris_view *parts = malloc((len + 1) * sizeof *parts);
+    if (buf == NULL || parts == NULL) {
+        free(buf);
+        free(parts);
+        *err = TEPTRIS_ERR_ALLOC;
+        return NULL;
+    }
+    int np = path_split(path, len, buf, parts);
+    if (np < 0) {
+        free(buf);
+        free(parts);
+        *err = TEPTRIS_ERR_ARG;
+        return NULL;
+    }
+    for (int i = 0; i < np && n != NULL; i++) {
+        if (teptris_node_kind(n) != TEPTRIS_TABLE) {
+            n = NULL;
+            break;
+        }
+        n = teptris_node_table_get(n, parts[i].ptr, parts[i].len);
+    }
+    free(buf);
+    free(parts);
+    if (n == NULL) {
+        *err = TEPTRIS_ERR_STATE;
+    }
+    return n;
+}
+
+/* The shared preamble: a retained document must exist and the path must
+ * resolve to a node. Returns the node (or NULL with last_error set and
+ * *out_status carrying the status). */
+static const teptris_node *doc_cst_target(const char *op, const char *path,
+                                          size_t path_len,
+                                          teptris_status *out_status)
+{
+    *out_status = TEPTRIS_OK;
+    if (g_doc == NULL) {
+        snprintf(last_error, sizeof last_error,
+                 "no retained document (loadsDoc first)");
+        *out_status = TEPTRIS_ERR_STATE;
+        return NULL;
+    }
+    teptris_status st;
+    const teptris_node *node = doc_resolve_path(g_doc, path, path_len, &st);
+    if (st != TEPTRIS_OK) {
+        if (st == TEPTRIS_ERR_STATE) {
+            snprintf(last_error, sizeof last_error, "%s: path not found", op);
+        } else if (st == TEPTRIS_ERR_ALLOC) {
+            snprintf(last_error, sizeof last_error, "out of memory");
+        } else {
+            snprintf(last_error, sizeof last_error, "%s: malformed key path",
+                     op);
+        }
+        *out_status = st;
+        return NULL;
+    }
+    return node;
+}
+
+static int cst_status(const char *op, teptris_status st)
+{
+    if (st != TEPTRIS_OK) {
+        snprintf(last_error, sizeof last_error, "%s: %s", op,
+                 teptris_status_string(st));
+    }
+    return (int)st;
+}
+
+/* The CST must exist BEFORE the first mutation: the on-demand build in
+ * teptris_document_emit_preserving links every source statement to
+ * the DOM node it produced, and a statement whose node was already
+ * detached (removed) or replaced cannot be linked afterwards — it
+ * would stay verbatim. Build it lazily on the first mutator call (one
+ * scan of the input; loadsDoc's parse path stays untouched). */
+static int ensure_cst(const char *op)
+{
+    if (g_cst_ready) {
+        return 0;
+    }
+    char *buf = NULL;
+    size_t len = 0;
+    teptris_status st = teptris_document_emit_preserving(g_doc, &buf, &len);
+    free(buf);
+    if (st != TEPTRIS_OK) {
+        return cst_status(op, st);
+    }
+    g_cst_ready = 1;
+    return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_doc_set_value(const char *path, size_t path_len,
+                               const char *text, size_t text_len)
+{
+    teptris_status st;
+    const teptris_node *node = doc_cst_target("setValue", path, path_len, &st);
+    if (node == NULL) {
+        return (int)st;
+    }
+    int rc = ensure_cst("setValue");
+    if (rc != 0) {
+        return rc;
+    }
+    st = teptris_node_set_value(g_doc, node, text, text_len);
+    return cst_status("setValue", st);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_doc_table_set(const char *path, size_t path_len,
+                               const char *key, size_t key_len,
+                               const char *text, size_t text_len)
+{
+    teptris_status st;
+    const teptris_node *node = doc_cst_target("tableSet", path, path_len, &st);
+    if (node == NULL) {
+        return (int)st;
+    }
+    int rc = ensure_cst("tableSet");
+    if (rc != 0) {
+        return rc;
+    }
+    st = teptris_node_table_set_value(g_doc, node, key, key_len, text,
+                                      text_len);
+    return cst_status("tableSet", st);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_doc_table_remove(const char *path, size_t path_len,
+                                  const char *key, size_t key_len)
+{
+    teptris_status st;
+    const teptris_node *node =
+        doc_cst_target("tableRemove", path, path_len, &st);
+    if (node == NULL) {
+        return (int)st;
+    }
+    int rc = ensure_cst("tableRemove");
+    if (rc != 0) {
+        return rc;
+    }
+    st = teptris_node_table_remove(g_doc, node, key, key_len);
+    return cst_status("tableRemove", st);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_doc_array_append(const char *path, size_t path_len,
+                                  const char *text, size_t text_len)
+{
+    teptris_status st;
+    const teptris_node *node =
+        doc_cst_target("arrayAppend", path, path_len, &st);
+    if (node == NULL) {
+        return (int)st;
+    }
+    int rc = ensure_cst("arrayAppend");
+    if (rc != 0) {
+        return rc;
+    }
+    st = teptris_node_array_append(g_doc, node, text, text_len);
+    return cst_status("arrayAppend", st);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_doc_emit_preserving(void)
+{
+    if (g_doc == NULL) {
+        snprintf(last_error, sizeof last_error,
+                 "no retained document (loadsDoc first)");
+        return (int)TEPTRIS_ERR_STATE;
+    }
+    char *buf = NULL;
+    size_t len = 0;
+    teptris_status st = teptris_document_emit_preserving(g_doc, &buf, &len);
+    if (st != TEPTRIS_OK) {
+        return cst_status("emitPreserving", st);
+    }
     g_toml = buf;
     g_toml_len = len;
     return 0;

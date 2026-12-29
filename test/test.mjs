@@ -5,7 +5,7 @@ import teptrisInit, { init, initApi } from "../src/index.js";
 
 // the consumer path: init() loads + instantiates + wraps
 const { loads, dump, dumpJson, planBuild, planWalk, planFree,
-  engineVersion } = await init();
+  loadsDoc, dumpDoc, validate, engineVersion } = await init();
 
 test("initApi wraps a raw module (advanced path)", async () => {
   const mod = await initModule();
@@ -589,7 +589,7 @@ test("vendored metaschemas resolve in memory (engine 0.3.23)", () => {
   );
   assert.equal(d7.validate('description = "d"\n').length, 0);
 
-  assert.equal(engineVersion(), "0.3.40");
+  assert.equal(engineVersion(), "0.3.41");
 });
 
 test("dialect-gated formats (engine 0.3.26)", () => {
@@ -617,7 +617,7 @@ test("unicode property escapes (engine 0.3.24)", () => {
     '{"properties":{"k":{"pattern":"^\\\\P{Letter}+$"}}}'
   );
   assert.equal(neg.validate("k = '123'\n").length, 0);
-  assert.equal(engineVersion(), "0.3.40");
+  assert.equal(engineVersion(), "0.3.41");
 });
 
 test("strict TOML 1.0 mode (engine 0.3.40)", () => {
@@ -632,3 +632,475 @@ test("strict TOML 1.0 mode (engine 0.3.40)", () => {
   assert.deepEqual(loads("a = 1\n[t]\nb = 2\n", { strictToml10: true }),
                    { a: 1, t: { b: 2 } });
 });
+
+// ---- engine 0.3.40/0.3.41 tooling surface -----------------------------
+// Source-map spans (teptris-ts#80), multi-error diagnostics (#81) and
+// the CST format-preserving edits (#82) over the retained document.
+
+const sliceBytes = (src, start, end) =>
+  Buffer.from(src, "utf8").subarray(start, end).toString("utf8");
+
+test("doc.sourcemap(): byte-exact statement spans in source order (#80)", () => {
+  const src =
+    "# header comment\n" +
+    'title = "demo"  # inline\n' +
+    "\n" +
+    "[owner]\n" +
+    "name = 'x'\n" +
+    'bio = """\n' +
+    "multi\n" +
+    'line"""\n' +
+    "[items]\n" +
+    "a.b = [1, 2,\n" +
+    "  3]\n" +
+    "[[tools]]\n" +
+    "x = { k = 1 }\n";
+  const spans = loadsDoc(src).sourcemap();
+  assert.equal(spans.length, 10);
+  const want = [
+    ["comment", "# header comment", null, null, 1, 1],
+    ["keyvalue", 'title = "demo"', "title", '"demo"', 2, 1],
+    ["comment", "# inline", null, null, 2, 17],
+    ["table", "[owner]", "owner", null, 4, 1],
+    ["keyvalue", "name = 'x'", "name", "'x'", 5, 1],
+    ["keyvalue", 'bio = """\nmulti\nline"""', "bio",
+     '"""\nmulti\nline"""', 6, 1],
+    ["table", "[items]", "items", null, 9, 1],
+    ["keyvalue", "a.b = [1, 2,\n  3]", "a.b", "[1, 2,\n  3]", 10, 1],
+    ["tableArray", "[[tools]]", "tools", null, 12, 1],
+    ["keyvalue", "x = { k = 1 }", "x", "{ k = 1 }", 13, 1],
+  ];
+  spans.forEach((s, i) => {
+    const [kind, text, key, value, line, column] = want[i];
+    assert.equal(s.kind, kind, `entry ${i} kind`);
+    assert.equal(sliceBytes(src, s.start, s.end), text, `entry ${i} slice`);
+    assert.equal(s.key, key, `entry ${i} key`);
+    assert.equal(s.line, line, `entry ${i} line`);
+    assert.equal(s.column, column, `entry ${i} column`);
+    if (value !== null) {
+      assert.equal(sliceBytes(src, s.valueStart, s.valueEnd), value,
+                   `entry ${i} value`);
+      assert.equal(sliceBytes(src, s.keyStart, s.keyEnd), key,
+                   `entry ${i} key bytes`);
+    }
+  });
+});
+
+test("doc.span(path): dotted paths resolve to value byte spans (#80)", () => {
+  const src =
+    "top = 1\n" +
+    "[owner]\n" +
+    'name = "x"\n' +
+    "sub.deep = 2\n" +
+    "[items]\n" +
+    "count = 3\n" +
+    "[a.b]\n" +
+    "c = 4\n";
+  const doc = loadsDoc(src);
+  const cases = [
+    ["top", "1"],
+    ["owner.name", '"x"'],
+    ["owner.sub.deep", "2"],
+    ["owner.deep", null],
+    ["items.count", "3"],
+    ["a.b.c", "4"],
+    ["missing", null],
+  ];
+  for (const [path, value] of cases) {
+    const sp = doc.span(path);
+    if (value === null) {
+      assert.equal(sp, null, path);
+    } else {
+      assert.ok(Array.isArray(sp) && sp.length === 2, path);
+      assert.equal(sliceBytes(src, sp[0], sp[1]), value, path);
+    }
+  }
+});
+
+test("source map: CRLF, quoted keys and trailing comments (#80)", () => {
+  const src = 'a = 1\r\n["t.1"]\r\n"k" = \'v\'\r\n# c\r\n';
+  const doc = loadsDoc(src);
+  const spans = doc.sourcemap();
+  assert.equal(spans.length, 4);
+  assert.equal(spans[0].kind, "keyvalue");
+  assert.equal(sliceBytes(src, spans[0].start, spans[0].end), "a = 1");
+  assert.equal(spans[0].line, 1);
+  assert.equal(spans[1].kind, "table");
+  assert.equal(sliceBytes(src, spans[1].start, spans[1].end), '["t.1"]');
+  assert.equal(spans[1].key, '"t.1"');
+  assert.equal(spans[1].line, 2);
+  assert.equal(spans[2].kind, "keyvalue");
+  assert.equal(sliceBytes(src, spans[2].start, spans[2].end), '"k" = \'v\'');
+  assert.equal(spans[2].key, '"k"');
+  assert.equal(sliceBytes(src, spans[2].valueStart, spans[2].valueEnd), "'v'");
+  assert.equal(spans[2].line, 3);
+  assert.equal(spans[2].column, 1);
+  assert.equal(spans[3].kind, "comment");
+  assert.equal(sliceBytes(src, spans[3].start, spans[3].end), "# c");
+  assert.equal(spans[3].line, 4);
+  assert.equal(spans[3].key, null);
+  const found = doc.span('"t.1".k');
+  assert.equal(sliceBytes(src, found[0], found[1]), "'v'");
+});
+
+test("doc handles are single-slot: a later loadsDoc invalidates the old handle", () => {
+  const a = loadsDoc("x = 1\n");
+  const b = loadsDoc("y = 2\n");
+  assert.throws(() => a.sourcemap(), /no longer held/);
+  assert.throws(() => a.setValue("x", "2"), /no longer held/);
+  assert.throws(() => a.emitPreserving(), /no longer held/);
+  assert.equal(b.span("y").length, 2);
+  assert.throws(() => loadsDoc(42), TypeError);
+  assert.throws(() => b.span(42), TypeError);
+});
+
+test("validate(toml): every confirmed error in source order (#81)", () => {
+  const src =
+    "ok1 = 1\n" +
+    "x1 =\n" +
+    "ok2 = 2\n" +
+    'x2 = "unterminated\n' +
+    "ok3 = 3\n" +
+    "[bad\n" +
+    "ok4 = 4\n" +
+    "x4 = @\n" +
+    "ok5 = 5\n" +
+    "x5 = 1 1\n";
+  const diags = validate(src);
+  assert.equal(diags.length, 5);
+  assert.deepEqual(diags.map((d) => d.line), [2, 4, 6, 8, 10]);
+  let prev = 0;
+  for (const d of diags) {
+    assert.notEqual(d.status, 0);
+    assert.ok(d.column >= 1);
+    assert.ok(typeof d.message === "string" && d.message.length > 0);
+    assert.ok(Array.isArray(d.span) && d.span.length === 2);
+    assert.ok(d.span[0] >= prev);
+    prev = d.span[0];
+  }
+});
+
+test("validate(toml): ten independent errors yield ten (#81)", () => {
+  let src = "";
+  for (let i = 0; i < 10; i++) {
+    src += `ok${i} = ${i}\n`;
+    src += `bad${i} =\n`;
+  }
+  const diags = validate(src);
+  assert.equal(diags.length, 10);
+  for (let i = 0; i < 10; i++) {
+    assert.equal(diags[i].line, 2 * i + 2);
+  }
+});
+
+test("validate(toml): a valid document yields [] (#81)", () => {
+  const src =
+    "# comment\n" +
+    'title = "demo"\n' +
+    "nums = [1, 2, 3]\n" +
+    'bio = """\n' +
+    "multi\n" +
+    'line"""\n' +
+    "[owner]\n" +
+    "name = 'x'\n";
+  assert.deepEqual(validate(src), []);
+  assert.deepEqual(validate(""), []);
+  assert.throws(() => validate(42), TypeError);
+});
+
+test("validate(toml): the first diagnostic matches the loads() error (#81)", () => {
+  const src = "a = 1\nb = [1, 2\nc = 3\nd = @\n";
+  let err = null;
+  try {
+    loads(src);
+  } catch (e) {
+    err = e;
+  }
+  assert.ok(err, "loads should throw on the broken document");
+  const diags = validate(src);
+  assert.ok(diags.length >= 1);
+  assert.equal(diags[0].line, err.line);
+  assert.equal(diags[0].column, err.column);
+  assert.deepEqual(diags[0].span, err.span);
+  assert.equal(
+    diags[0].message,
+    err.message.replace(/ \(line \d+, column \d+\)$/, ""));
+});
+
+test("validate(toml): semantic errors are collected beside syntax errors (#81)", () => {
+  const src = "a = 1\na = 2\nbad =\nc = 3\n";
+  const diags = validate(src);
+  assert.equal(diags.length, 2);
+  assert.equal(diags[0].status, 3); // TEPTRIS_ERR_SEMANTIC
+  assert.equal(diags[0].line, 2);
+  assert.equal(diags[1].status, 2); // TEPTRIS_ERR_SYNTAX
+  assert.equal(diags[1].line, 3);
+});
+
+test("validate(toml): a broken statement yields one diagnostic (#81)", () => {
+  const src = "a = [1, 2,\n     @,\n     3]\nb = 4\n";
+  const diags = validate(src);
+  assert.equal(diags.length, 1);
+  assert.equal(diags[0].line, 2);
+});
+
+// ---- CST format-preserving edits (teptris-ts#82) ----------------------
+
+const KITCHEN_SINK =
+  "# top comment\n" +
+  "\n" +
+  'title = "demo"   # trailing\n' +
+  "  indented = 1\n" +
+  "\n" +
+  "# before header\n" +
+  "[owner]  # header comment\n" +
+  "name = 'x'\n" +
+  'bio = """\n' +
+  "line one\n" +
+  "\n" +
+  'line two"""  # after multiline\n' +
+  "[items]\n" +
+  "nums = [ 1, 2, # array comment\n" +
+  "  3,\n" +
+  "]\n" +
+  "nested = { a = 1,   b = [ 1, { c = 2 } ] }\n" +
+  "[[tools]]\n" +
+  "x = { k = 1 }  # inline\n" +
+  "\n" +
+  "[[tools]]\n" +
+  "x = { k = 2 }\n" +
+  "\n" +
+  "# tail comment\n";
+
+test("CST: unmutated emitPreserving() is byte-identical and idempotent (#82)", () => {
+  const doc = loadsDoc(KITCHEN_SINK);
+  assert.equal(doc.emitPreserving(), KITCHEN_SINK);
+  assert.equal(doc.emitPreserving(), KITCHEN_SINK);
+});
+
+test("CST: CRLF and missing final newline round-trip (#82)", () => {
+  const crlf = "# c\r\na = 1  # t\r\n\r\n[t]\r\nb = 2\r\n";
+  assert.equal(loadsDoc(crlf).emitPreserving(), crlf);
+  const noNl = "a = 1\n[t]\nb = 2";
+  assert.equal(loadsDoc(noNl).emitPreserving(), noNl);
+});
+
+test("CST: a replaced value keeps the line's other bytes (#82)", () => {
+  const src =
+    "# header\n" +
+    'version = "1.2.3"   # trailing\n' +
+    "port = 8080\n";
+  const doc = loadsDoc(src);
+  doc.setValue("version", '"2.0.0"');
+  doc.setValue("port", '"eighty"');
+  assert.equal(doc.emitPreserving(),
+    "# header\n" +
+    "version = '2.0.0'   # trailing\n" +
+    "port = 'eighty'\n");
+  // the DOM moved with the bytes
+  assert.equal(dumpDoc(doc), "version = '2.0.0'\nport = 'eighty'\n");
+});
+
+test("CST: replaced values inside sections and dotted keys (#82)", () => {
+  const src = "[t]\nx = 1  # keep\n[t.sub]\ny = 'a'\n[d]\na.b = 1\n";
+  const doc = loadsDoc(src);
+  doc.setValue("t.x", "2");
+  doc.setValue("t.sub.y", "'zz'");
+  doc.setValue("d.a.b", "5");
+  assert.equal(doc.emitPreserving(),
+    "[t]\nx = 2  # keep\n[t.sub]\ny = 'zz'\n[d]\na.b = 5\n");
+});
+
+test("CST: multiline and inline-collection targets (#82)", () => {
+  let doc = loadsDoc('m = """\nline one\nline two\n"""  # keep\nz = 9\n');
+  doc.setValue("m", '"new"');
+  assert.equal(doc.emitPreserving(), "m = 'new'  # keep\nz = 9\n");
+
+  doc = loadsDoc('t = {a = 1, b = "x"}  # c\nz = 0\n');
+  doc.setValue("t", '{a = 2, b = "y"}');
+  assert.equal(doc.emitPreserving(), "t = {a = 2, b = 'y'}  # c\nz = 0\n");
+
+  doc = loadsDoc("arr = [\n  1,\n  2,\n]\nz = 0\n");
+  doc.setValue("arr", "[3, 4]");
+  assert.equal(doc.emitPreserving(), "arr = [3, 4]\nz = 0\n");
+});
+
+test("CST: an edit inside an inline table re-emits the value (#82)", () => {
+  const doc = loadsDoc("t = { a = 1, b = 2 }  # keep\nz = 0\n");
+  doc.setValue("t.a", "9");
+  assert.equal(doc.emitPreserving(), "t = {a = 9, b = 2}  # keep\nz = 0\n");
+});
+
+test("CST: inserted keys land after the owner's last statement (#82)", () => {
+  const src = "# hdr\na = 1\n\n[t]\nx = 1\n\n# between\n[u]\n\n[v]\n";
+  const doc = loadsDoc(src);
+  doc.tableSet("", "b", "2"); // root: after its last own statement
+  doc.tableSet("t", "y", "'s'"); // [t]: after x
+  doc.tableSet("v", "k", "{inner = true}"); // [v]: right after the header
+  assert.equal(doc.emitPreserving(),
+    "# hdr\n" +
+    "a = 1\n" +
+    "b = 2\n" +
+    "\n" +
+    "[t]\n" +
+    "x = 1\n" +
+    "y = 's'\n" +
+    "\n" +
+    "# between\n" +
+    "[u]\n" +
+    "\n" +
+    "[v]\n" +
+    "k = {inner = true}\n");
+});
+
+test("CST: inserted key anchors — root, dotted prefix, quotes, CRLF (#82)", () => {
+  // root without a statement: before the first header; comments stay
+  let doc = loadsDoc("# c\n[t]\nx = 1\n");
+  doc.tableSet("", "r", "1");
+  assert.equal(doc.emitPreserving(), "# c\nr = 1\n[t]\nx = 1\n");
+
+  // dotted key: the fresh line repeats the written prefix
+  doc = loadsDoc("[d]\na.b = 1\n\n[z]\n");
+  doc.tableSet("d.a", "c", "2");
+  assert.equal(doc.emitPreserving(), "[d]\na.b = 1\na.c = 2\n\n[z]\n");
+
+  // a quoted key is spelled quoted; a bare one bare
+  doc = loadsDoc("[t]\nx = 1\n");
+  doc.tableSet("t", "my key", "1");
+  doc.tableSet("t", "plain", "'v'");
+  assert.equal(doc.emitPreserving(),
+    "[t]\nx = 1\n'my key' = 1\nplain = 'v'\n");
+
+  // a source without its final newline gets one before the new line
+  doc = loadsDoc("a = 1");
+  doc.tableSet("", "b", "2");
+  assert.equal(doc.emitPreserving(), "a = 1\nb = 2\n");
+
+  // CRLF documents keep CRLF on the fresh lines
+  doc = loadsDoc("a = 1\r\n[t]\r\n");
+  doc.tableSet("", "b", "2");
+  doc.tableSet("t", "k", "3");
+  assert.equal(doc.emitPreserving(), "a = 1\r\nb = 2\r\n[t]\r\nk = 3\r\n");
+
+  // replacing through the table setter hits the existing statement
+  doc = loadsDoc("a = 1  # c\n");
+  doc.tableSet("", "a", "2");
+  assert.equal(doc.emitPreserving(), "a = 2  # c\n");
+});
+
+test("CST: a removed key drops exactly its line (#82)", () => {
+  let doc = loadsDoc("# before\na = 1  # trailing\n\nb = 2\nc = 3\n");
+  doc.tableRemove("", "b");
+  assert.equal(doc.emitPreserving(),
+    "# before\na = 1  # trailing\n\nc = 3\n");
+
+  // an inline member: the whole value re-emits
+  doc = loadsDoc("t = { a = 1, b = 2 }\nz = 0\n");
+  doc.tableRemove("t", "a");
+  assert.equal(doc.emitPreserving(), "t = {b = 2}\nz = 0\n");
+
+  // a dotted key line
+  doc = loadsDoc("[d]\na.b = 1\nz = 0\n");
+  doc.tableRemove("d.a", "b");
+  assert.equal(doc.emitPreserving(), "[d]\nz = 0\n");
+
+  // a removed last statement and an inserted key: the new line takes
+  // the removed one's place
+  doc = loadsDoc("a = 1\nb = 2\n");
+  doc.tableRemove("", "b");
+  doc.tableSet("", "c", "3");
+  assert.equal(doc.emitPreserving(), "a = 1\nc = 3\n");
+});
+
+test("CST: an appended array element (#82)", () => {
+  let doc = loadsDoc("arr = [1, 2]  # keep\nz = 0\n");
+  doc.arrayAppend("arr", "3");
+  assert.equal(doc.emitPreserving(), "arr = [1, 2, 3]  # keep\nz = 0\n");
+
+  // a multi-line array is re-emitted wholesale (documented)
+  doc = loadsDoc("arr = [\n  1, # one\n  2,\n]\n");
+  doc.arrayAppend("arr", "'x'");
+  assert.equal(doc.emitPreserving(), "arr = [1, 2, 'x']\n");
+});
+
+test("CST: the preserved output parses to the mutated DOM (#82)", () => {
+  const src = "# hdr\na = 1  # c\n\n[t]\nx = { k = 1 }\narr = [1, 2]\n";
+  const doc = loadsDoc(src);
+  doc.setValue("a", '"s"');
+  doc.setValue("t.x.k", "9");
+  doc.arrayAppend("t.arr", "3");
+  doc.tableSet("t", "new", "'v'");
+  const preserved = doc.emitPreserving();
+  assert.equal(preserved,
+    "# hdr\n" +
+    "a = 's'  # c\n" +
+    "\n" +
+    "[t]\n" +
+    "x = {k = 9}\n" +
+    "arr = [1, 2, 3]\n" +
+    "new = 'v'\n");
+  // semantic identity: parse(preserved) canonical == mutated canonical
+  // (dump() would hit the unrelated object-dump ordering floor here, so
+  // compare the engine's canonical emit of the two documents)
+  const canon = dumpDoc(doc);
+  // the canonical emitter still sees the mutated DOM through the marks,
+  // and the preserving emitter is idempotent
+  assert.equal(doc.emitPreserving(), preserved);
+  const reparsed = loadsDoc(preserved);
+  assert.equal(dumpDoc(reparsed), canon);
+});
+
+test("CST: quoted key paths and bare-vs-quoted components (#82)", () => {
+  let doc = loadsDoc('["t.1"]\n"k" = \'v\'\n');
+  doc.setValue('"t.1"."k"', "'w'");
+  assert.equal(doc.emitPreserving(), '["t.1"]\n"k" = \'w\'\n');
+  // a literal-quoted component works the same
+  doc = loadsDoc("['t.1']\n'k' = 'v'\n");
+  doc.setValue("'t.1'.'k'", "'w'");
+  assert.equal(doc.emitPreserving(), "['t.1']\n'k' = 'w'\n");
+});
+
+test("CST: rejections leave the document untouched (#82)", () => {
+  const src = "[t]\nx = 1\narr = [1]\nitems = [{a = 1}]\n";
+  const doc = loadsDoc(src);
+  const canon = dumpDoc(doc);
+  const bad = (fn, status) =>
+    assert.throws(fn, (e) => e instanceof Error && e.status === status);
+
+  bad(() => doc.setValue("", "1"), 6); // the root is not a value
+  bad(() => doc.setValue("t", "1"), 6); // a [section] is structure
+  bad(() => doc.arrayAppend("t.x", "1"), 6); // not an array
+  bad(() => doc.tableRemove("t.x", "x"), 6); // not a table
+  bad(() => doc.tableRemove("", "t"), 6); // a section is not removable
+  bad(() => doc.tableRemove("t", "nope"), 7); // absent key
+  bad(() => doc.setValue("nope.x", "1"), 7); // absent path
+  bad(() => doc.tableSet("nope", "k", "1"), 7);
+  bad(() => doc.setValue("a..b", "1"), 6); // malformed key path
+  bad(() => doc.setValue('"unterminated', "1"), 6);
+  // text that is not exactly one TOML value
+  bad(() => doc.setValue("t.x", "1 2"), 6);
+  bad(() => doc.setValue("t.x", "1 # c"), 6);
+  bad(() => doc.setValue("t.x", "[1,"), 6);
+  bad(() => doc.tableSet("t", "k", "="), 6);
+  // a rejected mutation leaves the document untouched
+  assert.equal(doc.emitPreserving(), src);
+  assert.equal(dumpDoc(doc), canon);
+
+  // argument type checks
+  assert.throws(() => doc.setValue(1, "1"), TypeError);
+  assert.throws(() => doc.tableSet("t", 1, "1"), TypeError);
+  assert.throws(() => doc.tableRemove("t", 1), TypeError);
+  assert.throws(() => doc.arrayAppend(null, "1"), TypeError);
+
+  // an [[array-of-tables]] is a section: not appendable, not a table
+  const aot = loadsDoc("[[items]]\nx = 1\n");
+  bad(() => aot.arrayAppend("items", "{a = 2}"), 6);
+  bad(() => aot.setValue("items", "1"), 6);
+
+  // a key inserted into the implicit parent of [a.b] has no anchor:
+  // the insert succeeds, the preserving emit refuses with ERR_STATE
+  const implicit = loadsDoc("[a.b]\nx = 1\n");
+  implicit.tableSet("a", "c", "1");
+  bad(() => implicit.emitPreserving(), 7);
+});
+
