@@ -97,6 +97,12 @@ export interface TeptrisApi {
    *  key or a malformed span/replacement. */
   edit(source: string, keyPath: string, replacement: string): string;
 
+  /** Multi-error diagnostics (engine 0.3.40, issue #249): every error
+   *  the statement-recovery pass confirms, in source order — an empty
+   *  array for a valid document. `loads`/`loadsDoc` keep throwing the
+   *  first error (its line/column/span equal `diagnostics[0]`'s). */
+  validate(toml: string): TeptrisDiagnostic[];
+
   /** Compile a descriptor plan (once) — materialize only the planned
    *  keys of any document via planWalk. Rows: a string name is a
    *  scalar; kind "collection" walks an array; kind "raw" takes the
@@ -143,10 +149,86 @@ export class Schema {
 }
 
 /** An opaque retained-document handle from {@link TeptrisApi.loadsDoc}
- *  (single slot: a later loadsDoc replaces the held document). */
+ *  (single slot: a later loadsDoc replaces the held document and
+ *  invalidates the earlier handle). */
 export interface TeptrisDoc {
   /** Renders "[teptris doc]". */
   toString(): string;
+
+  /** Source-map spans (engine 0.3.40, issue #250): the byte-exact
+   *  statement spans of the document's source, in source order — one
+   *  entry per key/value line, `[table]` / `[[array-of-tables]]`
+   *  header and comment (full-line or trailing). */
+  sourcemap(): TeptrisSpan[];
+
+  /** Resolve a dotted path to the [valueStart, valueEnd] byte span of
+   *  its key/value statement (the same textual path rules as
+   *  `edit()`), or null when no statement matches. */
+  span(path: string): [number, number] | null;
+
+  /** CST edit (engine 0.3.41, issue #252): replace the value at a
+   *  dotted key path with TOML value TEXT ("42", "\"s\"", "[1, 2]",
+   *  "{a = 1}"). Throws an Error carrying `.status` on a rejected
+   *  text, a section/root target or an absent path; a rejected edit
+   *  leaves the document untouched. */
+  setValue(path: string, text: string): void;
+
+  /** Set or insert `key` in the table a dotted path addresses ("" is
+   *  the root table): an existing key's value is replaced, an absent
+   *  key is inserted as a fresh statement after the table's last own
+   *  statement. Rejects with `.status` like setValue. */
+  tableSet(path: string, key: string, text: string): void;
+
+  /** Remove `key` from the table a dotted path addresses; the
+   *  statement's whole line goes with it. Throws an Error carrying
+   *  `.status` on an absent key or a section. */
+  tableRemove(path: string, key: string): void;
+
+  /** Append one element (TOML value TEXT) to the array a dotted path
+   *  addresses; the array re-emits in canonical form. Throws an Error
+   *  carrying `.status` when the target is not an array (a
+   *  `[[array-of-tables]]` is a section and is rejected). */
+  arrayAppend(path: string, text: string): void;
+
+  /** Emit the document over its own source bytes: every statement a
+   *  mutator did not touch is written back byte-for-byte — comments,
+   *  blank lines, indentation, spacing around `=`, trailing comments
+   *  and CRLF endings included — and only the edited values, removed
+   *  lines and inserted keys differ. Throws an Error carrying
+   *  `.status` when an inserted key has no statement to anchor to. */
+  emitPreserving(): string;
+}
+
+/** The kind of one statement in a source map (engine 0.3.40). */
+export type TeptrisSpanKind = "keyvalue" | "table" | "tableArray" | "comment";
+
+/** One statement span from {@link TeptrisDoc.sourcemap}. Offsets are
+ *  UTF-8 byte offsets into the parse input; line and column are
+ *  1-based. `key` is the dotted path text as written (null for a
+ *  comment); `keyStart`/`keyEnd` bound the key/path bytes and
+ *  `valueStart`/`valueEnd` the value bytes (key/value statements only). */
+export interface TeptrisSpan {
+  kind: TeptrisSpanKind;
+  start: number;
+  end: number;
+  line: number;
+  column: number;
+  key: string | null;
+  keyStart: number;
+  keyEnd: number;
+  valueStart: number;
+  valueEnd: number;
+}
+
+/** One diagnostic from {@link TeptrisApi.validate} (engine 0.3.40). */
+export interface TeptrisDiagnostic {
+  /** The engine status of this error (2 syntax, 3 semantic, ...). */
+  status: number;
+  line: number;
+  column: number;
+  message: string;
+  /** Byte offsets [start, end] of the offending position. */
+  span: [number, number];
 }
 
 /** One planned key of a {@link PlanRowSpec} tree. */

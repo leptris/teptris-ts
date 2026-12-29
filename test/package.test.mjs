@@ -91,13 +91,28 @@ test("the type declarations type-check against a consumer", () => {
       include: ["check.ts"],
     }));
     writeFileSync(join(consumer, "check.ts"), `
-      import { init, type TeptrisApi } from "teptris";
+      import { init, type TeptrisApi, type TeptrisDiagnostic,
+        type TeptrisDoc, type TeptrisSpan } from "teptris";
       const api: TeptrisApi = await init();
       const doc = api.loads('a = 1\\n[b]\\nc = "x"\\n');
       const n: number | null = doc.a as number;
       const s: string = api.dump(doc);
       const j: string = api.dumpJson(doc);
-      console.log(n, s, j);
+      const held: TeptrisDoc = api.loadsDoc('a = 1\\n[b]\\nc = "x"\\n');
+      const spans: TeptrisSpan[] = held.sourcemap();
+      const first: TeptrisSpan | undefined = spans[0];
+      const kind: string | undefined = first?.kind;
+      const key: string | null | undefined = first?.key;
+      const sp: [number, number] | null = held.span("a");
+      held.setValue("a", "2");
+      held.tableSet("", "z", "3");
+      held.tableRemove("", "z");
+      held.arrayAppend("arr", "1");
+      const out: string = held.emitPreserving();
+      const diags: TeptrisDiagnostic[] = api.validate('a = 1\\nb =\\n');
+      const line: number = diags.length > 0 ? diags[0].line : 0;
+      const span: [number, number] | null = diags.length > 0 ? diags[0].span : null;
+      console.log(n, s, j, kind, key, sp, out, line, span);
     `);
     const [tarball] = run("npm", ["pack", "--pack-destination", dir], { cwd: root }).trim().split("\n");
     run("npm", ["install", "--no-audit", "--no-fund", join(dir, tarball)],

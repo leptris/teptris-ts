@@ -637,7 +637,31 @@ export function initApi(mod) {
   // the engine document in the module (a later loadsDoc replaces it -
   // single slot); dumpDoc emits it with the C emitter. The roundtrip
   // dumpDoc(loadsDoc(s)) runs at C speed, no JS objects materialized.
+  // The handle also carries the engine 0.3.40/0.3.41 tooling faces:
+  // sourcemap()/span() (issue #250), the CST mutators + emitPreserving()
+  // (issue #252) - all in the same single slot.
   let docHeld = false;
+  let docSeq = 0;
+
+  // the engine status codes the JS layer names (teptris_status)
+  const ERR_ARG = 6, ERR_STATE = 7;
+
+  function docError(st, fallback) {
+    const e = new Error(UTF8ToString(mod._teptris_wasm_last_error()) ||
+      (fallback || `teptris error (status ${st})`));
+    e.status = st;
+    return e;
+  }
+
+  function readJsonOut() {
+    const jptr = mod._teptris_wasm_json();
+    const jlen = mod._teptris_wasm_json_len();
+    const value = JSON.parse(
+      utf8.decode(mod.HEAPU8.subarray(jptr, jptr + jlen)));
+    mod._teptris_wasm_free(jptr);
+    return value;
+  }
+
   function loadsDoc(toml) {
     if (typeof toml !== "string") {
       throw new TypeError("loadsDoc expects a string");
@@ -658,7 +682,110 @@ export function initApi(mod) {
       throw e;
     }
     docHeld = true;
-    return { toString() { return "[teptris doc]"; } };
+    const id = ++docSeq;
+    const live = () => {
+      if (!docHeld || id !== docSeq) {
+        throw new Error(
+          "this document is no longer held - a later loadsDoc replaces " +
+          "it (single slot)");
+      }
+    };
+
+    // Source-map spans (issue #250): the byte-exact statement spans of
+    // the document's source, in source order.
+    function sourcemap() {
+      live();
+      const st = mod._teptris_wasm_doc_sourcemap();
+      if (st !== 0) throw docError(st);
+      return readJsonOut();
+    }
+
+    // The value span [start, end] of the statement a dotted path
+    // resolves to (same textual path rules as edit()), or null.
+    function span(path) {
+      live();
+      if (typeof path !== "string") {
+        throw new TypeError("span expects a string key path");
+      }
+      const { ptr, len } = cstrLen(mod, path);
+      const st = mod._teptris_wasm_doc_span(ptr, len);
+      freeCstr(mod, ptr);
+      if (st === 0) return readJsonOut();
+      if (st === ERR_STATE) return null;
+      throw docError(st);
+    }
+
+    // ---- CST format-preserving edits (issue #252) --------------------
+    // Every mutator takes a dotted key path (bare or quoted TOML key
+    // components, from the document root; "" is the root table) and
+    // leaves the document unchanged when the engine rejects the edit.
+    // emitPreserving() writes the original bytes back for every
+    // statement a mutator did not touch.
+    function setValue(path, text) {
+      live();
+      if (typeof path !== "string" || typeof text !== "string") {
+        throw new TypeError("setValue expects (path, text) strings");
+      }
+      const p = cstrLen(mod, path), t = cstrLen(mod, text);
+      const st = mod._teptris_wasm_doc_set_value(p.ptr, p.len, t.ptr, t.len);
+      freeCstr(mod, p.ptr);
+      freeCstr(mod, t.ptr);
+      if (st !== 0) throw docError(st);
+    }
+
+    function tableSet(path, key, text) {
+      live();
+      for (const v of [path, key, text]) {
+        if (typeof v !== "string") {
+          throw new TypeError("tableSet expects (path, key, text) strings");
+        }
+      }
+      const p = cstrLen(mod, path), k = cstrLen(mod, key),
+            t = cstrLen(mod, text);
+      const st = mod._teptris_wasm_doc_table_set(
+        p.ptr, p.len, k.ptr, k.len, t.ptr, t.len);
+      freeCstr(mod, p.ptr);
+      freeCstr(mod, k.ptr);
+      freeCstr(mod, t.ptr);
+      if (st !== 0) throw docError(st);
+    }
+
+    function tableRemove(path, key) {
+      live();
+      if (typeof path !== "string" || typeof key !== "string") {
+        throw new TypeError("tableRemove expects (path, key) strings");
+      }
+      const p = cstrLen(mod, path), k = cstrLen(mod, key);
+      const st = mod._teptris_wasm_doc_table_remove(p.ptr, p.len, k.ptr, k.len);
+      freeCstr(mod, p.ptr);
+      freeCstr(mod, k.ptr);
+      if (st !== 0) throw docError(st);
+    }
+
+    function arrayAppend(path, text) {
+      live();
+      if (typeof path !== "string" || typeof text !== "string") {
+        throw new TypeError("arrayAppend expects (path, text) strings");
+      }
+      const p = cstrLen(mod, path), t = cstrLen(mod, text);
+      const st = mod._teptris_wasm_doc_array_append(p.ptr, p.len, t.ptr, t.len);
+      freeCstr(mod, p.ptr);
+      freeCstr(mod, t.ptr);
+      if (st !== 0) throw docError(st);
+    }
+
+    function emitPreserving() {
+      live();
+      const st = mod._teptris_wasm_doc_emit_preserving();
+      if (st !== 0) throw docError(st);
+      return readOut(mod._teptris_wasm_toml());
+    }
+
+    return {
+      toString() { return "[teptris doc]"; },
+      sourcemap, span, setValue, tableSet, tableRemove, arrayAppend,
+      emitPreserving,
+    };
   }
 
   function dumpDoc(doc) {
@@ -671,6 +798,21 @@ export function initApi(mod) {
       throw new Error(UTF8ToString(mod._teptris_wasm_last_error()));
     }
     return readOut(mod._teptris_wasm_toml());
+  }
+
+  // Multi-error diagnostics (engine 0.3.40, issue #249): every error
+  // the statement-recovery pass confirms, in source order - an empty
+  // array for a valid document. loads()/loadsDoc() keep throwing the
+  // first error (its line/column/span equal diagnostics[0]'s).
+  function validate(toml) {
+    if (typeof toml !== "string") {
+      throw new TypeError("validate expects a string");
+    }
+    const { ptr, len } = cstrLen(mod, toml);
+    const st = mod._teptris_wasm_validate(ptr, len);
+    freeCstr(mod, ptr);
+    if (st !== 0) throw docError(st);
+    return readJsonOut();
   }
 
   function engineVersion() {
@@ -910,7 +1052,7 @@ export function initApi(mod) {
     return new Schema(handle);
   }
 
-  return { loads, dump, dumpJson, planBuild, planWalk, planFree, loadsDoc, dumpDoc, engineVersion, edit, compileSchema, Schema };
+  return { loads, dump, dumpJson, planBuild, planWalk, planFree, loadsDoc, dumpDoc, engineVersion, edit, validate, compileSchema, Schema };
 }
 
 // The consumer entry: instantiate the engine once, get the API.
