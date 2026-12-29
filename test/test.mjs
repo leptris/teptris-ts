@@ -368,6 +368,27 @@ test("AoT-element nested tables promote to sections (engine-canonical)", async (
   assert.deepEqual(loads(dump(doc)), doc);
 });
 
+test("dump emits non-section arrays before a following table section (issue #84)", async () => {
+  // a table key before a plain-array key used to fail with status 7
+  // (invalid state): the engine writer is inside the section once the
+  // table header is written, so the array op must come first
+  const { dump, loads } = await init();
+  const v = { a: { x: 1 }, b: [1, 2] };
+  assert.equal(dump(v), "b = [1, 2]\n[a]\nx = 1\n");
+  assert.deepEqual(loads(dump(v)), v);
+  // empty array after a table
+  assert.equal(dump({ t: { x: 1 }, e: [] }), "e = []\n[t]\nx = 1\n");
+  // array of tables then a plain array
+  assert.equal(dump({ t: [{ x: 1 }], a: [1] }), "a = [1]\n[[t]]\nx = 1\n");
+  // an AoT element with a table before an array: the array emits first
+  const el = { t: [{ y: { z: 1 }, a: [1, 2] }] };
+  assert.equal(dump(el), "[[t]]\na = [1, 2]\n[t.y]\nz = 1\n");
+  assert.deepEqual(loads(dump(el)), el);
+  // inline context (mixed array elements) keeps insertion order
+  assert.equal(dump({ b: [1, { t: { x: 1 }, a: [1] }] }),
+    "b = [1, {t = {x = 1}, a = [1]}]\n");
+});
+
 test("dump accepts Date values (the JS ecosystem datetime shape)", async () => {
   const { dump, dumpJson, loads } = await init();
   assert.equal(dump({ d: new Date("2026-11-02T10:00:00Z") }),

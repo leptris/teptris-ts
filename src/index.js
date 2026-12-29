@@ -457,6 +457,39 @@ export function initApi(mod) {
          typeof v === "boolean" || typeof v === "bigint")) ||
       v instanceof Date;
     let depth = 0;
+    // one inline array value (op 0x09 .. 0x0C): shared by the
+    // section-level pass (before any table header) and the inline
+    // context (array elements, insertion order)
+    const emitInlineArray = (v) => {
+      byte(0x09);
+      for (let ai = 0; ai < v.length; ai++) {
+        const el = v[ai];
+        const et = typeof el;
+        if (et === "number") {
+          if (n + 9 > buf.length) ensure(9);
+          if (!Object.is(el, -0) && Number.isInteger(el) &&
+              el >= -I64_BOUND && el < I64_BOUND) {
+            buf[n++] = 3;
+            if (el >= -2147483648 && el <= 2147483647) {
+              dv.setInt32(n, el, true);
+              dv.setInt32(n + 4, el < 0 ? -1 : 0, true);
+            } else {
+              dv.setBigInt64(n, BigInt(el), true);
+            }
+          } else {
+            buf[n++] = 4;
+            dv.setFloat64(n, el, true);
+          }
+          n += 8;
+        } else if (et === "boolean") {
+          if (n + 1 > buf.length) ensure(1);
+          buf[n++] = el ? 6 : 5;
+        } else {
+          arrayVal(el);
+        }
+      }
+      byte(0x0C);
+    };
     const members = (o, inline) => {
       // name the engine's 512 ceiling: without this the JS stack
       // RangeErrors somewhere host-opaque (ruby's binding names it)
@@ -481,57 +514,53 @@ export function initApi(mod) {
           containers.push(k);
         }
       }
+      // Pass 1b (section context): inline arrays emit before any
+      // table section opens. Once a table header (0x08) is written
+      // the engine writer is inside that section, so a later
+      // root-level array op is TEPTRIS_ERR_STATE (teptris-ts#84) —
+      // the teptris-rs enc_table_scalars ordering: non-AoT arrays
+      // with the scalars, tables and AoTs after. Inline context
+      // (array elements) keeps insertion order: no section state.
+      if (!inline) {
+        for (let i = 0; i < containers.length; i++) {
+          const k = containers[i];
+          const v = o[k];
+          if (!Array.isArray(v)) continue;
+          const aot = v.length > 0 && v.every(
+            (x) => x !== null && typeof x === "object" &&
+              !Array.isArray(x) && !(x instanceof Date));
+          if (aot) continue;
+          wkey(k);
+          emitInlineArray(v);
+        }
+      }
       for (let i = 0; i < containers.length; i++) {
         const k = containers[i];
         const v = o[k];
         if (v === null || v === undefined) {
           throw new Error("null/undefined cannot round-trip through TOML (nan/inf parse to null in loads() and cannot re-enter)");
         }
-        wkey(k);
         if (Array.isArray(v)) {
           const aot = v.length > 0 && !inline && v.every(
             (x) => x !== null && typeof x === "object" &&
               !Array.isArray(x) && !(x instanceof Date));
-          if (aot) {
-            // element bodies are EXPLICIT (the element opens with the
-            // section op): nested tables promote to [path.sub]
-            // sections, matching the engine's canonical emitter - a
-            // true inline context (mixed-array elements) still passes
-            // true via arrayVal
-            byte(0x0A);
-            for (const el of v) { byte(8); members(el, false); byte(0x0C); }
-            byte(0x0C);
-          } else {
-            byte(0x09);
-            for (let ai = 0; ai < v.length; ai++) {
-              const el = v[ai];
-              const et = typeof el;
-              if (et === "number") {
-                if (n + 9 > buf.length) ensure(9);
-                if (!Object.is(el, -0) && Number.isInteger(el) &&
-                    el >= -I64_BOUND && el < I64_BOUND) {
-                  buf[n++] = 3;
-                  if (el >= -2147483648 && el <= 2147483647) {
-                    dv.setInt32(n, el, true);
-                    dv.setInt32(n + 4, el < 0 ? -1 : 0, true);
-                  } else {
-                    dv.setBigInt64(n, BigInt(el), true);
-                  }
-                } else {
-                  buf[n++] = 4;
-                  dv.setFloat64(n, el, true);
-                }
-                n += 8;
-              } else if (et === "boolean") {
-                if (n + 1 > buf.length) ensure(1);
-                buf[n++] = el ? 6 : 5;
-              } else {
-                arrayVal(el);
-              }
-            }
-            byte(0x0C);
+          if (!aot) {
+            if (!inline) continue; /* emitted with the scalars above */
+            wkey(k);
+            emitInlineArray(v);
+            continue;
           }
+          // element bodies are EXPLICIT (the element opens with the
+          // section op): nested tables promote to [path.sub]
+          // sections, matching the engine's canonical emitter - a
+          // true inline context (mixed-array elements) still passes
+          // true via arrayVal
+          wkey(k);
+          byte(0x0A);
+          for (const el of v) { byte(8); members(el, false); byte(0x0C); }
+          byte(0x0C);
         } else {
+          wkey(k);
           byte(inline ? 0x0B : 0x08);
           members(v, inline);
           byte(0x0C);
