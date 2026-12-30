@@ -809,9 +809,10 @@ export function initApi(mod) {
   // the engine document in the module (a later loadsDoc replaces it -
   // single slot); dumpDoc emits it with the C emitter. The roundtrip
   // dumpDoc(loadsDoc(s)) runs at C speed, no JS objects materialized.
-  // The handle also carries the engine 0.3.40/0.3.41 tooling faces:
-  // sourcemap()/span() (issue #250), the CST mutators + emitPreserving()
-  // (issue #252) - all in the same single slot.
+  // The handle also carries the engine tooling faces (0.3.40-0.3.42):
+  // sourcemap()/span() (issue #250), get() (issue #259), the CST
+  // mutators + emitPreserving() (issue #252) - all in the same single
+  // slot.
   let docHeld = false;
   let docSeq = 0;
 
@@ -872,8 +873,28 @@ export function initApi(mod) {
       return readJsonOut();
     }
 
-    // The value span [start, end] of the statement a dotted path
-    // resolves to (same textual path rules as edit()), or null.
+    // The value at a TOML path in the natural shapes of loads() (engine
+    // lookup, issue #259 / teptris-ts#86), or undefined when the path
+    // does not resolve. A malformed path throws with .status. The
+    // document carries no exact option: integer values are JS numbers.
+    function get(path) {
+      live();
+      if (typeof path !== "string") {
+        throw new TypeError("get expects a string key path");
+      }
+      const { ptr, len } = cstrLen(mod, path);
+      const st = mod._teptris_wasm_doc_get(ptr, len);
+      freeCstr(mod, ptr);
+      if (st === ERR_STATE) return undefined;
+      if (st !== 0) throw docError(st);
+      return readJsonOut();
+    }
+
+    // The byte span of the statement that directly defines the node a
+    // TOML path resolves to: a key/value statement's value bytes, or a
+    // [table] / [[array-of-tables]] header. Array-indexed paths
+    // (`items.0.sku`) resolve through the engine lookup; null when the
+    // path does not resolve or the node has no statement of its own.
     function span(path) {
       live();
       if (typeof path !== "string") {
@@ -946,6 +967,34 @@ export function initApi(mod) {
       if (st !== 0) throw docError(st);
     }
 
+    function renameKey(path, key, newKey) {
+      live();
+      for (const v of [path, key, newKey]) {
+        if (typeof v !== "string") {
+          throw new TypeError("renameKey expects (path, key, newKey) strings");
+        }
+      }
+      const p = cstrLen(mod, path), k = cstrLen(mod, key),
+            n = cstrLen(mod, newKey);
+      const st = mod._teptris_wasm_doc_rename_key(
+        p.ptr, p.len, k.ptr, k.len, n.ptr, n.len);
+      freeCstr(mod, p.ptr);
+      freeCstr(mod, k.ptr);
+      freeCstr(mod, n.ptr);
+      if (st !== 0) throw docError(st);
+    }
+
+    function removeTable(path) {
+      live();
+      if (typeof path !== "string") {
+        throw new TypeError("removeTable expects a string key path");
+      }
+      const p = cstrLen(mod, path);
+      const st = mod._teptris_wasm_doc_remove_table(p.ptr, p.len);
+      freeCstr(mod, p.ptr);
+      if (st !== 0) throw docError(st);
+    }
+
     function emitPreserving() {
       live();
       const st = mod._teptris_wasm_doc_emit_preserving();
@@ -955,8 +1004,8 @@ export function initApi(mod) {
 
     return {
       toString() { return "[teptris doc]"; },
-      sourcemap, span, setValue, tableSet, tableRemove, arrayAppend,
-      emitPreserving,
+      sourcemap, span, get, setValue, tableSet, tableRemove, arrayAppend,
+      renameKey, removeTable, emitPreserving,
     };
   }
 
@@ -975,13 +1024,17 @@ export function initApi(mod) {
   // Multi-error diagnostics (engine 0.3.40, issue #249): every error
   // the statement-recovery pass confirms, in source order - an empty
   // array for a valid document. loads()/loadsDoc() keep throwing the
-  // first error (its line/column/span equal diagnostics[0]'s).
-  function validate(toml) {
+  // first error (its line/column/span equal diagnostics[0]'s). Options
+  // carry the engine parse flags (strictToml10 -> the strict TOML 1.0
+  // grammar, teptris-ts#86).
+  function validate(toml, options) {
     if (typeof toml !== "string") {
       throw new TypeError("validate expects a string");
     }
+    const opts = readOptions(options, "validate");
+    const strict = !!opts.strictToml10;
     const { ptr, len } = cstrLen(mod, toml);
-    const st = mod._teptris_wasm_validate(ptr, len);
+    const st = mod._teptris_wasm_validate(ptr, len, strict ? 1 : 0);
     freeCstr(mod, ptr);
     if (st !== 0) throw docError(st);
     return readJsonOut();

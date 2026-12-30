@@ -146,11 +146,14 @@ export interface TeptrisApi {
    *  key or a malformed span/replacement. */
   edit(source: string, keyPath: string, replacement: string): string;
 
-  /** Multi-error diagnostics (engine 0.3.40, issue #249): every error
-   *  the statement-recovery pass confirms, in source order — an empty
-   *  array for a valid document. `loads`/`loadsDoc` keep throwing the
-   *  first error (its line/column/span equal `diagnostics[0]`'s). */
-  validate(toml: string): TeptrisDiagnostic[];
+  /** Multi-error diagnostics (engine 0.3.40; options engine 0.3.42,
+   *  issue #86): every error the statement-recovery pass confirms, in
+   *  source order — an empty array for a valid document.
+   *  `loads`/`loadsDoc` keep throwing the first error (its
+   *  line/column/span equal `diagnostics[0]`'s). `options.strictToml10`
+   *  applies the strict TOML 1.0 grammar exactly as `loads` does
+   *  (`options.exact` has no effect on diagnostics). */
+  validate(toml: string, options?: LoadOptions): TeptrisDiagnostic[];
 
   /** Compile a descriptor plan (once) — materialize only the planned
    *  keys of any document via planWalk. Rows: a string name is a
@@ -199,7 +202,14 @@ export class Schema {
 
 /** An opaque retained-document handle from {@link TeptrisApi.loadsDoc}
  *  (single slot: a later loadsDoc replaces the held document and
- *  invalidates the earlier handle). */
+ *  invalidates the earlier handle).
+ *
+ *  Paths use the engine's TOML key-path grammar (engine 0.3.42): dotted
+ *  components that are bare keys, single-line basic strings (escapes
+ *  decoded), literal strings, or 0-based decimal indices when the
+ *  current node is an array or an array of tables (`items.0.sku`);
+ *  whitespace around components and dots is ignored, and the empty
+ *  string `""` addresses the document root. */
 export interface TeptrisDoc {
   /** Renders "[teptris doc]". */
   toString(): string;
@@ -210,34 +220,76 @@ export interface TeptrisDoc {
    *  header and comment (full-line or trailing). */
   sourcemap(): TeptrisSpan[];
 
-  /** Resolve a dotted path to the [valueStart, valueEnd] byte span of
-   *  its key/value statement (the same textual path rules as
-   *  `edit()`), or null when no statement matches. */
+  /** The byte span of the statement that directly defines the node a
+   *  TOML path resolves to (engine 0.3.42: engine lookup + node span):
+   *  `[valueStart, valueEnd]` of a key/value statement's value, or
+   *  `[start, end]` of a `[table]` / `[[array-of-tables]]` header
+   *  statement. Array-indexed paths (`items.0.sku`) resolve. Returns
+   *  null when the path does not resolve or the node has no statement
+   *  of its own (an element inside an inline array, a member of an
+   *  inline table, an implicit table, a `[[..]]` array node). Throws an
+   *  Error carrying `.status` (6) on a malformed path. */
   span(path: string): [number, number] | null;
 
-  /** CST edit (engine 0.3.41, issue #252): replace the value at a
-   *  dotted key path with TOML value TEXT ("42", "\"s\"", "[1, 2]",
-   *  "{a = 1}"). Throws an Error carrying `.status` on a rejected
-   *  text, a section/root target or an absent path; a rejected edit
-   *  leaves the document untouched. */
+  /** The value at a TOML path (engine 0.3.42, issue #86) in the natural
+   *  shapes of `loads()`: real numbers, booleans, RFC 3339 datetime
+   *  strings, arrays and objects (non-finite floats as null). Always
+   *  natural shapes — document handles carry no `exact` option, so
+   *  integers are JS numbers (the 2^53 precision floor and the
+   *  int/float collapse of the default `loads()` apply). Returns
+   *  undefined when the path does not resolve; a malformed path throws
+   *  an Error carrying `.status` (6). */
+  get(path: string): TomlValue | undefined;
+
+  /** CST edit (engine 0.3.41, issue #252): replace the value at a TOML
+   *  path with TOML value TEXT ("42", "\"s\"", "[1, 2]", "{a = 1}").
+   *  Array-indexed paths resolve (`items.0.sku`). Throws an Error
+   *  carrying `.status` on a rejected text, a section/root target or
+   *  an absent path; a rejected edit leaves the document untouched. */
   setValue(path: string, text: string): void;
 
-  /** Set or insert `key` in the table a dotted path addresses ("" is
+  /** Set or insert `key` in the table a TOML path addresses ("" is
    *  the root table): an existing key's value is replaced, an absent
    *  key is inserted as a fresh statement after the table's last own
    *  statement. Rejects with `.status` like setValue. */
   tableSet(path: string, key: string, text: string): void;
 
-  /** Remove `key` from the table a dotted path addresses; the
+  /** Remove `key` from the table a TOML path addresses; the
    *  statement's whole line goes with it. Throws an Error carrying
    *  `.status` on an absent key or a section. */
   tableRemove(path: string, key: string): void;
 
-  /** Append one element (TOML value TEXT) to the array a dotted path
+  /** Append one element (TOML value TEXT) to the array a TOML path
    *  addresses; the array re-emits in canonical form. Throws an Error
    *  carrying `.status` when the target is not an array (a
    *  `[[array-of-tables]]` is a section and is rejected). */
   arrayAppend(path: string, text: string): void;
+
+  /** CST edit (engine 0.3.42, issue #86): rename `key` in the table
+   *  `tablePath` addresses, keeping the value and the line's other
+   *  bytes (spacing around `=`, trailing comments; the new name takes
+   *  its canonical TOML spelling — bare when possible, quoted
+   *  otherwise). `key` and `newKey` are decoded key names, not TOML
+   *  spellings. A dotted key line has only its last component
+   *  replaced; an inline-table member re-emits the inline table
+   *  wholesale. Renaming to the same decoded name is a no-op. Throws
+   *  an Error carrying `.status` on an absent key or path (7), or on a
+   *  collision with an existing key, a section value, a non-table
+   *  target, an invalid newKey or a malformed path (6); a rejected
+   *  rename leaves the document untouched. */
+  renameKey(tablePath: string, key: string, newKey: string): void;
+
+  /** CST edit (engine 0.3.42, issue #86): remove the `[table]` or
+   *  `[[array-of-tables]]` section the path resolves to, with its
+   *  whole subtree, format-preserving: every header and key/value
+   *  statement of the section and its descendant sections is dropped
+   *  whole-line (trailing comments included); standalone comments and
+   *  blank lines stay. `items.0` removes one array-of-tables element;
+   *  `items` removes the whole `[[items]]` section. Throws an Error
+   *  carrying `.status` on the root, an inline or implicit table, a
+   *  non-table target or a malformed path (6), and on an absent or
+   *  already-removed path (7; removal is not idempotent). */
+  removeTable(path: string): void;
 
   /** Emit the document over its own source bytes: every statement a
    *  mutator did not touch is written back byte-for-byte — comments,

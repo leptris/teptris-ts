@@ -93,7 +93,7 @@ test("the type declarations type-check against a consumer", () => {
     writeFileSync(join(consumer, "check.ts"), `
       import { init, type TeptrisApi, type TeptrisDiagnostic,
         type TeptrisDoc, type TeptrisSpan, type LoadOptions,
-        type DumpOptions } from "teptris";
+        type DumpOptions, type TomlValue } from "teptris";
       const api: TeptrisApi = await init();
       const doc = api.loads('a = 1\\n[b]\\nc = "x"\\n');
       const n: number | null = doc.a as number;
@@ -115,12 +115,19 @@ test("the type declarations type-check against a consumer", () => {
       held.tableSet("", "z", "3");
       held.tableRemove("", "z");
       held.arrayAppend("arr", "1");
+      const gv: TomlValue | undefined = held.get("a");
+      held.get("items.0.sku");
+      held.renameKey("", "a", "a2");
+      held.removeTable("b");
+      const after: TomlValue | undefined = held.get("a2");
       const out: string = held.emitPreserving();
       const diags: TeptrisDiagnostic[] = api.validate('a = 1\\nb =\\n');
+      const strictDiags: TeptrisDiagnostic[] = api.validate(
+        'a = "\\\\e"\\n', { strictToml10: true });
       const line: number = diags.length > 0 ? diags[0].line : 0;
       const span: [number, number] | null = diags.length > 0 ? diags[0].span : null;
       console.log(n, s, j, kind, key, sp, out, line, span, bi, exactDump,
-        exactJson);
+        exactJson, gv, after, strictDiags.length);
     `);
     const [tarball] = run("npm", ["pack", "--pack-destination", dir], { cwd: root }).trim().split("\n");
     run("npm", ["install", "--no-audit", "--no-fund", join(dir, tarball)],
