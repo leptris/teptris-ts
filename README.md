@@ -14,7 +14,9 @@ import { init } from "teptris";
 
 const teptris = await init();
 teptris.loads('a = 1');               // → { a: 1 }
+teptris.loads('a = 9007199254740993', { exact: true }); // → { a: 9007199254740993n }
 teptris.dump(obj);                    // → canonical TOML string
+teptris.dump({ a: 1n, b: 1 }, { exact: true }); // → "a = 1\nb = 1.0\n"
 teptris.dumpJson(obj);                // → natural JSON string
 teptris.edit(src, "serve.port", "9090"); // → the file with ONE value rewritten
 const schema = teptris.compileSchema('{"properties":{"port":{"type":"integer"}}}');
@@ -48,6 +50,22 @@ as `null`. `dump` emits canonical TOML through the builder; `dumpJson`
 emits the same tree as natural JSON — the string a host hands straight
 to JSON consumers, and the engine's fastest emit mode. Errors carry
 `message`/`line`/`column` and the byte-offset `span` (E5).
+
+**Exact numeric model (issue #87):** `loads(toml, { exact: true })` lifts
+both documented floors — TOML integers load as `BigInt` across the full
+int64 range (`-9223372036854775808` … `9223372036854775807` exact, no
+2^53 rounding) and TOML floats stay `Number` (under `exact` a `BigInt`
+is always an integer and a `Number` is always a float: `-776571136.0`
+stays a float, and non-finite floats are `NaN`/`±Infinity` instead of
+`null`). `dump(value, { exact: true })` emits `bigint` as an integer
+literal (outside int64 throws, as always) and `number` as a float
+literal even when integral (`1` → `1.0`); strings, booleans and
+datetimes are unchanged. The default (no `exact`) is unchanged:
+number-only natural JSON with the 2^53 precision floor and the
+int/float collapse. `dumpJson` keeps its natural-JSON shapes — `bigint`
+emits as an integer literal, but JSON numbers cannot carry `BigInt` (or
+int/float distinctions) through `JSON.parse`, so BigInt in an exact tree
+does not round-trip through JSON.
 
 **Tooling surface (engine 0.3.40/0.3.41):**
 

@@ -8,11 +8,16 @@
  *   const json = teptris.dumpJson(doc);
  */
 
-/** A parsed TOML value: datetimes are RFC 3339 strings, non-finite
- *  floats (nan/inf) are null. */
+/** A parsed TOML value. Default (non-exact) loads: integers and floats
+ *  are both `number`, datetimes are RFC 3339 strings, non-finite
+ *  floats (nan/inf) are null. Exact loads (`options.exact: true`):
+ *  integers are `bigint` across the full int64 range, floats are
+ *  `number` (including `-0`, `NaN` and `±Infinity`), datetimes are
+ *  RFC 3339 strings. */
 export type TomlValue =
   | string
   | number
+  | bigint
   | boolean
   | null
   | TomlTable
@@ -41,35 +46,79 @@ export interface LoadOptions {
    *  1.0-only parser. Default false: the permissive TOML 1.1
    *  superset. */
   strictToml10?: boolean;
+  /** Exact numeric model (issue #87): TOML integers become `BigInt`
+   *  across the full int64 range (no 2^53 rounding) and TOML floats
+   *  stay `number` — under exact a `bigint` is always an integer and
+   *  a `number` is always a float. Integral floats keep their type
+   *  (`-776571136.0` loads as the number -776571136 and dumps back as
+   *  `-776571136.0` under `dump(..., { exact: true })`), and
+   *  non-finite floats load as Number `NaN`/`±Infinity` instead of the
+   *  default's null. Strings, booleans and RFC 3339 datetime strings
+   *  are unchanged. Default false: the two documented floors
+   *  (precision past 2^53, int/float collapse) remain. */
+  exact?: boolean;
+}
+
+/** Options for dump(). */
+export interface DumpOptions {
+  /** Exact numeric model (issue #87): `bigint` emits as an integer
+   *  literal (outside int64 throws, as always); `number` emits as a
+   *  float literal even when integral (`1` → `1.0`), so an exact
+   *  loads()/dump() round trip preserves the int/float distinction.
+   *  Strings, booleans and datetimes are unchanged. Default false:
+   *  number-only behaviour, where integral numbers emit as integers
+   *  unless they are -0 or outside the int64 bounds. */
+  exact?: boolean;
 }
 
 export interface TeptrisApi {
-  /** Parse TOML into a JS object (natural-JSON view: real numbers,
-   *  booleans, RFC 3339 datetime strings, non-finite floats as
-   *  null). Throws TeptrisError on invalid input.
+  /** Parse TOML into a JS object. Throws TeptrisError on invalid
+   *  input.
    *
+   *  Default (exact absent/false): the natural-JSON view — real
+   *  numbers, booleans, RFC 3339 datetime strings, non-finite floats
+   *  as null. Two documented floors apply here:
    *  Precision floor: JS numbers lose precision past 2^53, so
    *  integer literals beyond that round (9223372036854775807 reads
    *  back as 9223372036854776000). dump() never wraps: values past
    *  the int64 bounds emit as floats, and bigints outside int64
    *  throw.
-   *
    *  Type floor: JSON numbers carry no int/float distinction, so an
    *  integral-valued float (-776571136.0) loads as a plain number and
    *  dump() re-emits it as an integer - the .0-ness is unrecoverable
-   *  (py/ruby/rs keep it; their loads carry typed values). Nesting
-   *  past the engine's 512 ceiling dumps with a named
+   *  (py/ruby/rs keep it; their loads carry typed values).
+   *
+   *  Exact (`options.exact: true`): BOTH floors are lifted — every
+   *  TOML integer loads as `BigInt` (full int64 range exact; `bigint`
+   *  is always an integer), every TOML float loads as `Number`
+   *  (always a float; integral floats stay `number`, non-finite
+   *  floats are `NaN`/`±Infinity` rather than null), and strings,
+   *  booleans and RFC 3339 datetime strings are unchanged. Pair with
+   *  `dump(table, { exact: true })` for a type-preserving round trip.
+   *
+   *  Nesting past the engine's 512 ceiling dumps with a named
    *  'nesting too deep' error. */
   loads(toml: string, options?: LoadOptions): TomlTable;
 
   /** Serialize a table to canonical TOML via the engine builder.
    *  RFC 3339 strings re-enter as datetimes. Throws TypeError for
-   *  non-table roots, Error for unsupported values. */
-  dump(value: TomlTable): string;
+   *  non-table roots, Error for unsupported values.
+   *
+   *  With `options.exact: true`: `bigint` emits as an integer literal
+   *  (outside int64 throws, as today); `number` emits as a float
+   *  literal even when integral (`1` → `1.0`); strings, booleans and
+   *  datetimes are unchanged. Without `exact` the number-only default
+   *  is unchanged (integral numbers emit as integers unless -0 or out
+   *  of the int64 bounds). */
+  dump(value: TomlTable, options?: DumpOptions): string;
 
   /** Serialize a table to natural JSON (the engine's fastest emit
    *  mode): real numbers, booleans, RFC 3339 datetime strings,
-   *  non-finite floats as null. */
+   *  non-finite floats as null. Natural-JSON shapes are kept in both
+   *  modes: `bigint` emits as an integer literal (outside int64
+   *  throws), but JSON numbers carry neither BigInt nor int/float
+   *  distinctions through `JSON.parse`, so a BigInt in an exact tree
+   *  cannot round-trip through JSON. */
   dumpJson(value: TomlTable): string;
 
   /** The libteptris engine version inside this build. */

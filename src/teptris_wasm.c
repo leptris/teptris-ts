@@ -50,6 +50,55 @@ static int finish_load(teptris_document *doc, teptris_status st) {
     return (int)st;
 }
 
+/* Exact-mode loads (teptris-ts#87): hand back the engine's
+ * self-describing flat typed buffer (teptris_document_flatten) instead
+ * of natural JSON. The JS side decodes it with the int/float kinds and
+ * the full int64 payload intact - the natural-JSON emit is lossy for
+ * integers past 2^53 and carries no int/float distinction. */
+static int finish_load_flat(teptris_document *doc, teptris_status st) {
+    if (st != TEPTRIS_OK || doc == NULL) {
+        if (doc != NULL) {
+            const teptris_error *e = teptris_document_error(doc);
+            set_last_error_from(e);
+            teptris_document_free(doc);
+        } else {
+            snprintf(last_error, sizeof last_error, "parse failed");
+            last_error_line = 0;
+            last_error_column = 0;
+            last_error_start_offset = 0;
+            last_error_end_offset = 0;
+        }
+        return (int)st;
+    }
+    uint8_t *buf = NULL;
+    size_t blen = 0;
+    st = teptris_document_flatten(doc, &buf, &blen);
+    teptris_document_free(doc);
+    if (st != TEPTRIS_OK) {
+        free(buf);
+        snprintf(last_error, sizeof last_error, "%s",
+                 teptris_status_string(st));
+        last_error_line = 0;
+        last_error_column = 0;
+        last_error_start_offset = 0;
+        last_error_end_offset = 0;
+        return (int)st;
+    }
+    g_json = (char *)buf;
+    g_json_len = blen;
+    return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int teptris_wasm_load_exact(const char *data, size_t len, int flags) {
+    teptris_document *doc = NULL;
+    teptris_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.flags = (uint32_t)flags;
+    teptris_status st = teptris_parse(data, len, &opts, &doc);
+    return finish_load_flat(doc, st);
+}
+
 EMSCRIPTEN_KEEPALIVE
 int teptris_wasm_load(const char *data, size_t len) {
     teptris_document *doc = NULL;
