@@ -329,6 +329,161 @@ test("2^63-1-shaped numbers take the float path (the literal rounds)", () => {
   assert.equal(dump({ a: 9223372036854775807 }), "a = 9.223372036854776e18\n");
 });
 
+// ---- exact numeric model (teptris-ts#87): loads/dump `exact` option --
+
+test("exact loads: TOML integers become BigInt across the int64 range (#87)", () => {
+  const d = loads(
+    "min = -9223372036854775808\nmax = 9223372036854775807\n" +
+    "p53 = 9007199254740993\nn53 = -9007199254740993\n" +
+    "zero = 0\nhex = 0xdead_beef\n", { exact: true });
+  assert.equal(typeof d.min, "bigint");
+  assert.equal(d.min, -9223372036854775808n);
+  assert.equal(d.max, 9223372036854775807n);
+  assert.equal(d.p53, 9007199254740993n);
+  assert.equal(d.n53, -9007199254740993n);
+  assert.equal(d.zero, 0n);
+  assert.equal(d.hex, 3735928559n);
+});
+
+test("exact loads: TOML floats stay Number (#87)", () => {
+  const d = loads(
+    "one = 1.0\npi = 3.5\nexp = 1e100\nneg = -0.0\n" +
+    "nanV = nan\ninfV = inf\nninf = -inf\n", { exact: true });
+  assert.ok(typeof d.one === "number" && d.one === 1);
+  assert.equal(d.pi, 3.5);
+  assert.equal(d.exp, 1e100);
+  assert.ok(Object.is(d.neg, -0));
+  assert.ok(Number.isNaN(d.nanV));
+  assert.equal(d.infV, Infinity);
+  assert.equal(d.ninf, -Infinity);
+});
+
+test("exact mode lifts the two documented floors; default keeps them (#87)", () => {
+  assert.equal(loads("a = 9223372036854775807\n").a, 9223372036854776000);
+  assert.equal(loads("a = 9223372036854775807\n", { exact: true }).a,
+               9223372036854775807n);
+  assert.equal(dump(loads("a = -776571136.0\n")), "a = -776571136\n");
+  assert.equal(
+    dump(loads("a = -776571136.0\n", { exact: true }), { exact: true }),
+    "a = -776571136.0\n");
+  assert.equal(loads("x = nan\n").x, null);
+  assert.equal(loads("x = nan\n", { exact: false }).x, null);
+  assert.equal(typeof loads("a = 1\n").a, "number");
+  assert.equal(typeof loads("a = 1\n", { exact: false }).a, "number");
+  assert.equal(dump({ a: 1 }, { exact: false }), "a = 1\n");
+});
+
+test("exact int64 and integral-float round trip is exact (#87)", () => {
+  const src = "min = -9223372036854775808\nmax = 9223372036854775807\n" +
+    "p53 = 9007199254740993\nn53 = -9007199254740993\n" +
+    "one = 1.0\nneg = -776571136.0\nexp = 1e100\nnzero = -0.0\n" +
+    "nanV = nan\ninfV = inf\nninf = -inf\n";
+  const v = loads(src, { exact: true });
+  const text = dump(v, { exact: true });
+  assert.equal(text, src);
+  assert.deepEqual(loads(text, { exact: true }), v);
+});
+
+test("exact dump: bigint is an integer literal, number is a float literal (#87)", () => {
+  assert.equal(
+    dump({ i: 1n, f: 1, half: 0.5, neg: -0.0, b: true, s: "x" },
+         { exact: true }),
+    "i = 1\nf = 1.0\nhalf = 0.5\nneg = -0.0\nb = true\ns = 'x'\n");
+  assert.equal(dump({ i: 9007199254740993n }, { exact: true }),
+               "i = 9007199254740993\n");
+  assert.equal(dump({ f: 1e100 }, { exact: true }), "f = 1e100\n");
+});
+
+test("small bigints dump through the int64 path (#87)", () => {
+  // the setInt32 fast path must not feed a BigInt to ToNumber
+  assert.equal(dump({ a: 5n, b: -7n, c: 2147483647n, d: -2147483648n }),
+               "a = 5\nb = -7\nc = 2147483647\nd = -2147483648\n");
+  assert.equal(dump({ a: [5n, 6n] }), "a = [5, 6]\n");
+});
+
+test("exact dump: out-of-range bigint throws; boundaries emit exactly (#87)", () => {
+  assert.throws(() => dump({ a: 9223372036854775808n }, { exact: true }),
+                /int64 range/);
+  assert.throws(() => dump({ a: -9223372036854775809n }, { exact: true }),
+                /int64 range/);
+  assert.throws(() => dump({ a: [9223372036854775808n] }, { exact: true }),
+                /int64 range/);
+  assert.throws(() => dump({ t: { a: 9223372036854775808n } }, { exact: true }),
+                /int64 range/);
+  assert.equal(
+    dump({ a: -9223372036854775808n, b: 9223372036854775807n }, { exact: true }),
+    "a = -9223372036854775808\nb = 9223372036854775807\n");
+});
+
+test("exact mode: nested tables, arrays and mixed BigInt/Number trees (#87)", () => {
+  const src = "[t]\nints = [1, -9223372036854775808, 9007199254740993]\n" +
+    "floats = [1.0, 2.5, -0.0]\nmixed = [1, 1.0, 9007199254740993]\n" +
+    "[[items]]\nid = 9007199254740993\nscore = 1.0\n" +
+    "[[items]]\nid = 2\nscore = 2.0\n";
+  const v = loads(src, { exact: true });
+  assert.deepEqual(v.t.ints, [1n, -9223372036854775808n, 9007199254740993n]);
+  assert.ok(v.t.floats.every((x) => typeof x === "number"));
+  assert.equal(v.t.floats[0], 1);
+  assert.equal(v.t.floats[1], 2.5);
+  assert.ok(Object.is(v.t.floats[2], -0));
+  assert.deepEqual(v.t.mixed, [1n, 1, 9007199254740993n]);
+  assert.equal(v.items[0].id, 9007199254740993n);
+  assert.ok(typeof v.items[0].score === "number" && v.items[0].score === 1);
+  assert.equal(v.items[1].id, 2n);
+  assert.equal(dump(v, { exact: true }), src);
+  assert.deepEqual(loads(dump(v, { exact: true }), { exact: true }), v);
+  const nested = loads("a = [[1, 2.0], [3]]\n", { exact: true });
+  assert.deepEqual(nested.a, [[1n, 2], [3n]]);
+  assert.equal(dump(nested, { exact: true }), "a = [[1, 2.0], [3]]\n");
+});
+
+test("exact loads: datetimes and strings match the default view (#87)", () => {
+  const src = "o = 1979-05-27T07:32:00-07:00\nd = 1979-05-27\n" +
+    "t = 07:32:00\nl = 1979-05-27T07:32:00.5\n" +
+    "frac = 1979-05-27T07:32:00.000000001Z\ns = \"1\"\nb = true\n";
+  const exact = loads(src, { exact: true });
+  assert.deepEqual(exact, loads(src));
+  assert.equal(exact.o, "1979-05-27T07:32:00-07:00");
+  assert.equal(exact.frac, "1979-05-27T07:32:00.000000001Z");
+  assert.equal(exact.s, "1");
+  assert.equal(exact.b, true);
+});
+
+test("dumpJson keeps natural-JSON shapes with BigInt trees (#87)", () => {
+  const v = loads("i = 9007199254740993\nsmall = 1\nf = 1.0\ns = 'x'\n",
+                  { exact: true });
+  const j = dumpJson(v);
+  assert.equal(j, '{"i":9007199254740993,"small":1,"f":1,"s":"x"}');
+  // JSON numbers cannot carry BigInt back - the documented non-round-trip
+  assert.equal(JSON.parse(j).i, 9007199254740992);
+  assert.equal(dumpJson({ a: 5n }), '{"a":5}');
+  assert.throws(() => dumpJson({ a: 9223372036854775808n }), /int64 range/);
+  assert.equal(dumpJson(loads("f = 1.0\n", { exact: true })), '{"f":1}');
+});
+
+test("exact option validation (#87)", () => {
+  for (const bad of ["exact", 1, true, [], { exact: "yes" }, { exact: 1 },
+                     { exact: null }]) {
+    assert.throws(() => loads("a = 1\n", bad), TypeError);
+    assert.throws(() => dump({ a: 1 }, bad), TypeError);
+  }
+  assert.deepEqual(loads("a = 1\n", null), { a: 1 });
+  assert.equal(dump({ a: 1 }, null), "a = 1\n");
+  assert.deepEqual(loads("a = 1\n", { exact: true, strictToml10: true }),
+                   { a: 1n });
+  assert.throws(() => loads('s = "\\e"\n', { exact: true, strictToml10: true }),
+                (e) => e instanceof Error && e.line === 1);
+});
+
+test("exact loads errors carry line/column/span like the default path (#87)", () => {
+  assert.throws(() => loads("a = 1\nb = ?\n", { exact: true }), (e) => {
+    assert.equal(e.line, 2);
+    assert.equal(e.column, 5);
+    assert.deepEqual(e.span, [10, 10]);
+    return true;
+  });
+});
+
 test("edit rewrites exactly the value bytes", async () => {
   const { edit } = await init();
   const src = "# c\n[serve]\nport = 8080  # keep\n";

@@ -92,12 +92,19 @@ test("the type declarations type-check against a consumer", () => {
     }));
     writeFileSync(join(consumer, "check.ts"), `
       import { init, type TeptrisApi, type TeptrisDiagnostic,
-        type TeptrisDoc, type TeptrisSpan } from "teptris";
+        type TeptrisDoc, type TeptrisSpan, type LoadOptions,
+        type DumpOptions } from "teptris";
       const api: TeptrisApi = await init();
       const doc = api.loads('a = 1\\n[b]\\nc = "x"\\n');
       const n: number | null = doc.a as number;
       const s: string = api.dump(doc);
       const j: string = api.dumpJson(doc);
+      const loadOpts: LoadOptions = { exact: true };
+      const dumpOpts: DumpOptions = { exact: true };
+      const exactDoc = api.loads('i = 9007199254740993\\nf = 1.0\\n', loadOpts);
+      const bi: bigint | number = exactDoc.i as bigint;
+      const exactDump: string = api.dump(exactDoc, dumpOpts);
+      const exactJson: string = api.dumpJson(exactDoc);
       const held: TeptrisDoc = api.loadsDoc('a = 1\\n[b]\\nc = "x"\\n');
       const spans: TeptrisSpan[] = held.sourcemap();
       const first: TeptrisSpan | undefined = spans[0];
@@ -112,7 +119,8 @@ test("the type declarations type-check against a consumer", () => {
       const diags: TeptrisDiagnostic[] = api.validate('a = 1\\nb =\\n');
       const line: number = diags.length > 0 ? diags[0].line : 0;
       const span: [number, number] | null = diags.length > 0 ? diags[0].span : null;
-      console.log(n, s, j, kind, key, sp, out, line, span);
+      console.log(n, s, j, kind, key, sp, out, line, span, bi, exactDump,
+        exactJson);
     `);
     const [tarball] = run("npm", ["pack", "--pack-destination", dir], { cwd: root }).trim().split("\n");
     run("npm", ["install", "--no-audit", "--no-fund", join(dir, tarball)],

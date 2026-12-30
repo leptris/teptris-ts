@@ -104,6 +104,122 @@ function maybeRfc3339(v) {
   return c0 >= 48 && c0 <= 57 && DATETIME_CHARS.test(v);
 }
 
+// options validation shared by loads/dump: absent/null is the default,
+// anything else must be an object and `exact` (when present) a boolean.
+function readOptions(options, name) {
+  if (options === undefined || options === null) return {};
+  if (typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError(`${name} options must be an object`);
+  }
+  if (options.exact !== undefined && typeof options.exact !== "boolean") {
+    throw new TypeError(`${name}: options.exact must be a boolean`);
+  }
+  return options;
+}
+
+// Exact-mode loads (teptris-ts#87): decode the engine's self-describing
+// flat typed buffer (teptris_document_flatten) - integers as BigInt
+// across the full int64 range, floats as Number, datetimes as the same
+// RFC 3339 strings the natural-JSON emit produces. Layout (teptris.h):
+//   table  0x01 u32 n *(u32 klen key node)
+//   array  0x02 u32 n *(node)
+//   string 0x03 u32 len bytes
+//   int    0x04 i64
+//   float  0x05 f64
+//   bool   0x06 / 0x07
+//   dt     0x08..0x0B i64 y u8 mo d h mi s u32 ns i64 off (25 B)
+// Scalars are little-endian. Non-finite floats stay Number NaN/±Infinity
+// here (the default natural-JSON path's null mapping is its own floor).
+function decodeFlat(heap, ptr, len) {
+  const bytes = heap.subarray(ptr, ptr + len);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, len);
+  let pos = 0;
+  const u32 = () => { const v = dv.getUint32(pos, true); pos += 4; return v; };
+  const u8 = () => dv.getUint8(pos++);
+  const i64 = () => { const v = dv.getBigInt64(pos, true); pos += 8; return v; };
+  const f64 = () => { const v = dv.getFloat64(pos, true); pos += 8; return v; };
+  const str = (n) => {
+    const s = utf8.decode(bytes.subarray(pos, pos + n));
+    pos += n;
+    return s;
+  };
+  const pad2 = (n) => (n < 10 ? "0" + n : "" + n);
+  const pad4 = (n) => (n < 10 ? "000" + n : n < 100 ? "00" + n :
+                       n < 1000 ? "0" + n : "" + n);
+  // byte-for-byte the engine's emit_dt (emitter shared layer): the same
+  // strings as the default natural-JSON loads.
+  const datetime = (kind) => {
+    const year = Number(i64()), month = u8(), day = u8(), hour = u8(),
+          minute = u8(), second = u8(), ns = u32(),
+          off = Number(i64());
+    let s = "";
+    if (kind !== 0x0B) { /* not time-local */
+      s = pad4(year) + "-" + pad2(month) + "-" + pad2(day);
+      if (kind !== 0x0A) s += "T"; /* not date-local */
+    }
+    if (kind !== 0x0A) {
+      s += pad2(hour) + ":" + pad2(minute) + ":" + pad2(second);
+    }
+    if (ns !== 0 && kind !== 0x0A) {
+      const d = String(ns).padStart(9, "0");
+      let e = 9;
+      while (d.charCodeAt(e - 1) === 48) e--;
+      s += "." + d.slice(0, e);
+    }
+    if (kind === 0x08) {
+      if (off === 0) {
+        s += "Z";
+      } else {
+        const a = off < 0 ? -off : off;
+        s += (off < 0 ? "-" : "+") + pad2(Math.floor(a / 3600)) + ":" +
+             pad2(Math.floor((a % 3600) / 60));
+      }
+    }
+    return s;
+  };
+  const value = () => {
+    const tag = u8();
+    switch (tag) {
+      case 0x01: { /* table */
+        const n = u32();
+        const o = {};
+        for (let i = 0; i < n; i++) {
+          const key = str(u32());
+          const v = value();
+          if (key === "__proto__") {
+            // own property, like JSON.parse - never the prototype setter
+            Object.defineProperty(o, key, {
+              value: v, writable: true, enumerable: true, configurable: true,
+            });
+          } else {
+            o[key] = v;
+          }
+        }
+        return o;
+      }
+      case 0x02: { /* array */
+        const n = u32();
+        const a = new Array(n);
+        for (let i = 0; i < n; i++) a[i] = value();
+        return a;
+      }
+      case 0x03: return str(u32());
+      case 0x04: return i64();
+      case 0x05: return f64();
+      case 0x06: return false;
+      case 0x07: return true;
+      case 0x08: case 0x09: case 0x0A: case 0x0B: return datetime(tag);
+      default:
+        throw new Error(`exact loads: bad flat node tag ${tag}`);
+    }
+  };
+  const out = value();
+  if (pos !== len) {
+    throw new Error("exact loads: flat buffer has trailing bytes");
+  }
+  return out;
+}
+
 function buildValue(mod, b, key, v, errs) {
   const kp = key == null ? 0 : cstr(mod, key);
   try {
@@ -123,6 +239,15 @@ function buildValue(mod, b, key, v, errs) {
         } else {
           mod._teptris_wasm_builder_put_float(b, kp, v);
         }
+        return;
+      case "bigint":
+        // exact-tree integers reach the builder path (dumpJson);
+        // outside int64 the builder would silently truncate
+        if (v < I64_MIN_BIG || v > I64_MAX_BIG) {
+          errs.push(new Error(`bigint out of int64 range: ${v}`));
+          return;
+        }
+        mod._teptris_wasm_builder_put_integer(b, kp, v);
         return;
       case "boolean":
         mod._teptris_wasm_builder_put_boolean(b, kp, v ? 1 : 0);
@@ -185,17 +310,29 @@ export function initApi(mod) {
     if (typeof toml !== "string") {
       throw new TypeError("loads expects a string");
     }
-    const strict = !!(options && options.strictToml10);
+    const opts = readOptions(options, "loads");
+    const strict = !!opts.strictToml10;
+    const exact = opts.exact === true;
     const { ptr, len } = cstrLen(mod, toml);
-    const st = strict ? mod._teptris_wasm_load_ex(ptr, len, 1)
-                      : mod._teptris_wasm_load(ptr, len);
+    const st = exact
+      ? mod._teptris_wasm_load_exact(ptr, len, strict ? 1 : 0)
+      : strict ? mod._teptris_wasm_load_ex(ptr, len, 1)
+               : mod._teptris_wasm_load(ptr, len);
     let value = null, error = null;
     if (st === 0) {
       const jptr = mod._teptris_wasm_json();
       const jlen = mod._teptris_wasm_json_len();
-      value = JSON.parse(
-        utf8.decode(mod.HEAPU8.subarray(jptr, jptr + jlen)));
-      mod._teptris_wasm_free(jptr);
+      if (exact) {
+        try {
+          value = decodeFlat(mod.HEAPU8, jptr, jlen);
+        } finally {
+          mod._teptris_wasm_free(jptr);
+        }
+      } else {
+        value = JSON.parse(
+          utf8.decode(mod.HEAPU8.subarray(jptr, jptr + jlen)));
+        mod._teptris_wasm_free(jptr);
+      }
     } else {
       error = {
         message: UTF8ToString(mod._teptris_wasm_last_error()),
@@ -246,10 +383,12 @@ export function initApi(mod) {
   // Fused dumps: the object tree is encoded ONCE into a writer
   // op-stream (Uint8Array), then a single crossing builds the TOML
   // text - no per-value builder calls, no DOM, no second walk.
-  function dump(obj) {
+  function dump(obj, options) {
     if (obj === null || typeof obj !== "object" || Array.isArray(obj)) {
       throw new TypeError("dump expects a table object (TOML roots are tables)");
     }
+    const opts = readOptions(options, "dump");
+    const exact = opts.exact === true;
 
     let buf = new Uint8Array(1 << 16);
     let n = 0;
@@ -271,7 +410,11 @@ export function initApi(mod) {
     };
     const i64 = (v) => {
       ensure(8);
-      if (v >= -2147483648 && v <= 2147483647) {
+      // bigint payloads (exact-int64 trees, small values included) must
+      // not reach setInt32's ToNumber conversion - that throws
+      if (typeof v === "bigint") {
+        dv.setBigInt64(n, v, true);
+      } else if (v >= -2147483648 && v <= 2147483647) {
         dv.setInt32(n, v, true);
         dv.setInt32(n + 4, v < 0 ? -1 : 0, true);
       } else {
@@ -333,7 +476,7 @@ export function initApi(mod) {
          * shapes (scalar_int AND scalar_float) are exactly this, and
          * the float side was paying wkey/byte/f64 closure hops plus
          * the generic type cascade per key */
-        const isInt = !Object.is(v, -0) && Number.isInteger(v) &&
+        const isInt = !exact && !Object.is(v, -0) && Number.isInteger(v) &&
           v >= -I64_BOUND && v < I64_BOUND;
         ensure(4 + k.length * 3 + 9);
         buf[n++] = 1; /* the KEY op */
@@ -390,9 +533,9 @@ export function initApi(mod) {
         // loads-rounded values past i64max, and setBigInt64 silently
         // WRAPS out-of-range values (9223372036854775807 dumped as
         // INT64_MIN); -0.0 must keep its sign, so it goes to the
-        // float path too
-        if (Object.is(v, -0)) { byte(4); f64(v); return; }
-        if (Number.isInteger(v) &&
+        // float path too. Under `exact` a Number is ALWAYS a float.
+        if (!exact && Object.is(v, -0)) { byte(4); f64(v); return; }
+        if (!exact && Number.isInteger(v) &&
             v >= -I64_BOUND && v < I64_BOUND) { byte(3); i64(v); return; }
         byte(4); f64(v);
         return;
@@ -467,7 +610,7 @@ export function initApi(mod) {
         const et = typeof el;
         if (et === "number") {
           if (n + 9 > buf.length) ensure(9);
-          if (!Object.is(el, -0) && Number.isInteger(el) &&
+          if (!exact && !Object.is(el, -0) && Number.isInteger(el) &&
               el >= -I64_BOUND && el < I64_BOUND) {
             buf[n++] = 3;
             if (el >= -2147483648 && el <= 2147483647) {
@@ -574,7 +717,7 @@ export function initApi(mod) {
         /* array elements carry no key: the mega-array shape writes
          * the op + 8 bytes directly instead of the scalar cascade */
         ensure(9);
-        if (!Object.is(el, -0) && Number.isInteger(el) &&
+        if (!exact && !Object.is(el, -0) && Number.isInteger(el) &&
             el >= -I64_BOUND && el < I64_BOUND) {
           buf[n++] = 3;
           if (el >= -2147483648 && el <= 2147483647) {
@@ -601,7 +744,7 @@ export function initApi(mod) {
           const xt = typeof x;
           if (xt === "number") {
             if (n + 9 > buf.length) ensure(9);
-            if (!Object.is(x, -0) && Number.isInteger(x) &&
+            if (!exact && !Object.is(x, -0) && Number.isInteger(x) &&
                 x >= -I64_BOUND && x < I64_BOUND) {
               buf[n++] = 3;
               if (x >= -2147483648 && x <= 2147483647) {
