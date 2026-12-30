@@ -765,7 +765,7 @@ test("vendored metaschemas resolve in memory (engine 0.3.23)", () => {
   );
   assert.equal(d7.validate('description = "d"\n').length, 0);
 
-  assert.equal(engineVersion(), "0.3.41");
+  assert.equal(engineVersion(), "0.3.42");
 });
 
 test("dialect-gated formats (engine 0.3.26)", () => {
@@ -793,7 +793,7 @@ test("unicode property escapes (engine 0.3.24)", () => {
     '{"properties":{"k":{"pattern":"^\\\\P{Letter}+$"}}}'
   );
   assert.equal(neg.validate("k = '123'\n").length, 0);
-  assert.equal(engineVersion(), "0.3.41");
+  assert.equal(engineVersion(), "0.3.42");
 });
 
 test("strict TOML 1.0 mode (engine 0.3.40)", () => {
@@ -1280,3 +1280,387 @@ test("CST: rejections leave the document untouched (#82)", () => {
   bad(() => implicit.emitPreserving(), 7);
 });
 
+
+// ---- engine 0.3.42: path lookup, get, renameKey/removeTable (#86) ----
+
+test("doc.get(path): natural value shapes of loads() (#86)", () => {
+  const src =
+    "int = 42\n" +
+    "flt = 3.5\n" +
+    "neg_zero = -0.0\n" +
+    "big = 9223372036854775807\n" +
+    "bool = true\n" +
+    'str = "hi"\n' +
+    "dt = 1979-05-27T07:32:00Z\n" +
+    "dtl = 1979-05-27T07:32:00.25\n" +
+    "dt_offset = 1979-05-27T07:32:00-07:00\n" +
+    "ld = 1979-05-27\n" +
+    "lt = 07:32:00\n" +
+    "nanv = nan\n" +
+    "infv = -inf\n" +
+    'arr = [1, "two", [3.5, false]]\n' +
+    'inline = { a = 1, b = ["x"] }\n' +
+    "[server]\n" +
+    'host = "localhost"\n' +
+    "ports = [80, 443]\n" +
+    "[server.tls]\n" +
+    "on = true\n";
+  const doc = loadsDoc(src);
+  assert.equal(doc.get("int"), 42);
+  assert.equal(doc.get("flt"), 3.5);
+  assert.ok(Object.is(doc.get("neg_zero"), -0));
+  assert.equal(doc.get("big"), 9223372036854776000);
+  assert.equal(doc.get("bool"), true);
+  assert.equal(doc.get("str"), "hi");
+  assert.equal(doc.get("dt"), "1979-05-27T07:32:00Z");
+  assert.equal(doc.get("dtl"), "1979-05-27T07:32:00.25");
+  assert.equal(doc.get("dt_offset"), "1979-05-27T07:32:00-07:00");
+  assert.equal(doc.get("ld"), "1979-05-27");
+  assert.equal(doc.get("lt"), "07:32:00");
+  assert.equal(doc.get("nanv"), null);
+  assert.equal(doc.get("infv"), null);
+  assert.deepEqual(doc.get("arr"), [1, "two", [3.5, false]]);
+  assert.deepEqual(doc.get("inline"), { a: 1, b: ["x"] });
+  assert.equal(doc.get("server.host"), "localhost");
+  assert.deepEqual(doc.get("server.ports"), [80, 443]);
+  assert.equal(doc.get("server.tls.on"), true);
+  assert.deepEqual(doc.get("server"), {
+    host: "localhost", ports: [80, 443], tls: { on: true },
+  });
+  // the root is the same natural view loads() returns
+  assert.deepEqual(doc.get(""), loads(src));
+  // whitespace around components and dots is ignored
+  assert.equal(doc.get(" server . tls . on "), true);
+});
+
+test("doc.get(path): array indices and quoted/escaped keys (#86)", () => {
+  const src =
+    '"a.b" = 1\n' +
+    'zero = { "0" = 10 }\n' +
+    "[[items]]\n" +
+    'sku = "A"\n' +
+    'tags = ["x", "y"]\n' +
+    "[[items]]\n" +
+    'sku = "B"\n' +
+    'tags = ["z"]\n' +
+    '["x y"]\n' +
+    '"q\\"k" = 2\n' +
+    "'lit\\k' = 3\n" +
+    '["caf\\u00e9"]\n' +
+    "z = 4\n" +
+    "[neg]\n" +
+    '"-1" = 7\n';
+  const doc = loadsDoc(src);
+  assert.equal(doc.get('"a.b"'), 1);
+  assert.equal(doc.get('"x y"."q\\"k"'), 2);
+  assert.equal(doc.get('\'x y\'.\'lit\\k\''), 3);
+  assert.equal(doc.get('"caf\\u00e9".z'), 4);
+  assert.equal(doc.get('"caf\\u00E9".z'), 4); // uppercase hex too
+  assert.equal(doc.get("items.0.sku"), "A");
+  assert.equal(doc.get("items.1.sku"), "B");
+  assert.equal(doc.get("items.0.tags.1"), "y");
+  assert.equal(doc.get("items.1.tags.0"), "z");
+  assert.deepEqual(doc.get("items.0"), { sku: "A", tags: ["x", "y"] });
+  assert.deepEqual(doc.get("items"), [
+    { sku: "A", tags: ["x", "y"] },
+    { sku: "B", tags: ["z"] },
+  ]);
+  // a bare digit token is an index on an array, a key on a table
+  assert.equal(doc.get("zero.0"), 10);
+  assert.equal(doc.get('zero."0"'), 10);
+  // a bare "-1" is a key name, not an index
+  assert.equal(doc.get("neg.-1"), 7);
+  assert.equal(doc.get("neg.-1.x"), undefined);
+});
+
+test("doc.get(path): undefined unresolved, Error .status malformed (#86)", () => {
+  const doc = loadsDoc(
+    "[t]\nx = 1\narr = [1, 2]\n[[items]]\nsku = \"A\"\n");
+  assert.equal(doc.get("missing"), undefined);
+  assert.equal(doc.get("t.missing"), undefined);
+  assert.equal(doc.get("t.x.deeper"), undefined);
+  assert.equal(doc.get("t.arr.5"), undefined);
+  assert.equal(doc.get("t.arr.-1"), undefined); // key into an array
+  assert.equal(doc.get('t.arr."0"'), undefined); // quoted -> key, not index
+  assert.equal(doc.get("items.1"), undefined); // out of range
+  assert.equal(doc.get('nope."x"'), undefined);
+  assert.equal(doc.get("t.arr.0"), 1);
+  for (const bad of ["a..b", ".a", "a.", "t x", '"unterminated',
+                     "'unterminated", '"a\\q"', '"\\uD800"', "t.[0]"]) {
+    assert.throws(() => doc.get(bad),
+                  (e) => e instanceof Error && e.status === 6, bad);
+  }
+  assert.throws(() => doc.get(42), TypeError);
+  assert.throws(() => doc.get(null), TypeError);
+  // a stale handle throws before reaching the engine
+  const stale = loadsDoc("a = 1\n");
+  loadsDoc("b = 2\n");
+  assert.throws(() => stale.get("a"), /no longer held/);
+});
+
+test("engine lookup: CST mutators and span address arrays (#86)", () => {
+  const src =
+    "top = 1\n" +
+    "[serve]\n" +
+    "port = 8080\n" +
+    'host = "localhost"\n' +
+    "[[items]]\n" +
+    'sku = "A"\n' +
+    "qty = 2\n" +
+    'tags = ["x"]\n' +
+    "[[items]]\n" +
+    'sku = "B"\n' +
+    "qty = 5\n";
+  const doc = loadsDoc(src);
+  doc.setValue("items.0.sku", '"Z"');
+  doc.tableSet("items.1", "note", '"n"');
+  doc.arrayAppend("items.0.tags", "'y'");
+  doc.tableRemove("items.0", "qty");
+  doc.setValue('serve."host"', "'h'");
+  const out = doc.emitPreserving();
+  assert.equal(out,
+    "top = 1\n" +
+    "[serve]\n" +
+    "port = 8080\n" +
+    "host = 'h'\n" +
+    "[[items]]\n" +
+    "sku = 'Z'\n" +
+    "tags = ['x', 'y']\n" +
+    "[[items]]\n" +
+    'sku = "B"\n' +
+    "qty = 5\n" +
+    "note = 'n'\n");
+  // the DOM and the preserved bytes agree
+  assert.equal(doc.get("items.0.sku"), "Z");
+  assert.equal(doc.get("items.0.qty"), undefined);
+  assert.deepEqual(doc.get("items.0.tags"), ["x", "y"]);
+  assert.equal(doc.get("items.1.note"), "n");
+  const canon = dumpDoc(doc);
+  const reparsed = loadsDoc(out);
+  assert.equal(dumpDoc(reparsed), canon);
+
+  // span: header / value spans through array indices
+  const src2 =
+    "t = 1\n" +
+    "[owner]\n" +
+    "name = 'x'\n" +
+    "[items]\n" +
+    "arr = [1, 2]\n" +
+    "[a.b]\n" +
+    "c = 4\n" +
+    "[[tools]]\n" +
+    "x = 9\n" +
+    "[[tools]]\n" +
+    "x = 10\n";
+  const d2 = loadsDoc(src2);
+  const slice = (sp) => sliceBytes(src2, sp[0], sp[1]);
+  assert.equal(slice(d2.span("owner.name")), "'x'");
+  assert.equal(slice(d2.span("owner")), "[owner]");
+  assert.equal(slice(d2.span("items.arr")), "[1, 2]");
+  assert.equal(slice(d2.span("a.b")), "[a.b]");
+  assert.equal(slice(d2.span("tools.0.x")), "9");
+  assert.equal(slice(d2.span("tools.1.x")), "10");
+  const h0 = d2.span("tools.0"), h1 = d2.span("tools.1");
+  assert.equal(slice(h0), "[[tools]]");
+  assert.equal(slice(h1), "[[tools]]");
+  assert.ok(h0[0] < h1[0], "tools.0 and tools.1 are distinct headers");
+  assert.equal(d2.span("tools.2"), null); // out of range
+  assert.equal(d2.span("tools.0.x.y"), null); // scalar descent
+  assert.equal(d2.span("items.arr.1"), null); // element has no statement
+  assert.equal(d2.span("a"), null); // implicit table has no header
+  assert.throws(() => d2.span("tools..x"),
+                (e) => e instanceof Error && e.status === 6);
+  // malformed paths keep the mutators' ERR_ARG mapping
+  const bad = (fn) => assert.throws(fn,
+    (e) => e instanceof Error && e.status === 6);
+  bad(() => d2.setValue("a..b", "1"));
+  bad(() => d2.tableSet("a..b", "k", "1"));
+  bad(() => d2.tableRemove("a..b", "k"));
+  bad(() => d2.arrayAppend("a..b", "1"));
+  bad(() => d2.renameKey("a..b", "k", "j"));
+  bad(() => d2.removeTable("a..b"));
+});
+
+test("CST: renameKey renames in place, preserving the line (#86)", () => {
+  const src =
+    "# header\n" +
+    'title = "demo"  # keep\n' +
+    "\n" +
+    "[owner]\n" +
+    "name = 'x'\n" +
+    "id = 1\n" +
+    "\n" +
+    "[serve]\n" +
+    "port = 8080\n" +
+    "\n" +
+    "[[items]]\n" +
+    'sku = "A"\n' +
+    "qty = 2\n";
+  const doc = loadsDoc(src);
+  doc.renameKey("", "title", "name2");
+  doc.renameKey("owner", "name", "full name"); // quoted when needed
+  doc.renameKey("serve", "port", "listen");
+  doc.renameKey("items.0", "sku", "code"); // indexed table path
+  const out = doc.emitPreserving();
+  assert.equal(out,
+    "# header\n" +
+    'name2 = "demo"  # keep\n' +
+    "\n" +
+    "[owner]\n" +
+    "'full name' = 'x'\n" +
+    "id = 1\n" +
+    "\n" +
+    "[serve]\n" +
+    "listen = 8080\n" +
+    "\n" +
+    "[[items]]\n" +
+    'code = "A"\n' +
+    "qty = 2\n");
+  // the DOM moved with the bytes
+  assert.equal(doc.get("name2"), "demo");
+  assert.equal(doc.get("owner.\"full name\""), "x");
+  assert.equal(doc.get("serve.listen"), 8080);
+  assert.equal(doc.get("items.0.code"), "A");
+  assert.equal(doc.get("items.0.sku"), undefined);
+  const canon = dumpDoc(doc);
+  const reparsed = loadsDoc(out);
+  assert.equal(dumpDoc(reparsed), canon);
+
+  // a dotted key line renames only its last component
+  let d = loadsDoc("[d]\na.b = 1\n");
+  d.renameKey("d.a", "b", "c");
+  assert.equal(d.emitPreserving(), "[d]\na.c = 1\n");
+
+  // an inline-table member re-emits the inline table
+  d = loadsDoc("t = { a = 1, b = 2 }\n");
+  d.renameKey("t", "a", "z");
+  assert.equal(d.emitPreserving(), "t = {z = 1, b = 2}\n");
+
+  // quoted keys: the old spelling is replaced by the canonical new one;
+  // the same decoded name is a no-op that keeps the original spelling
+  d = loadsDoc('["t.1"]\n\'k\' = \'v\'\n');
+  d.renameKey('"t.1"', "k", "k2");
+  assert.equal(d.emitPreserving(), '["t.1"]\nk2 = \'v\'\n');
+  d = loadsDoc('"k" = 1\n');
+  d.renameKey("", "k", "k");
+  assert.equal(d.emitPreserving(), '"k" = 1\n');
+});
+
+test("CST: renameKey rejections leave the document untouched (#86)", () => {
+  const src = "[t]\nx = 1\ny = 2\ninl = { a = 1 }\n[t.sub]\nz = 3\n";
+  const doc = loadsDoc(src);
+  const canon = dumpDoc(doc);
+  const bad = (fn, status) =>
+    assert.throws(fn, (e) => e instanceof Error && e.status === status);
+  bad(() => doc.renameKey("", "nope", "q"), 7); // absent key
+  bad(() => doc.renameKey("nope", "x", "q"), 7); // absent path
+  bad(() => doc.renameKey("t", "x", "y"), 6); // collides with y
+  bad(() => doc.renameKey("", "t", "t2"), 6); // a section is not a key
+  bad(() => doc.renameKey("t.x", "x", "q"), 6); // not a table
+  bad(() => doc.renameKey("t", "x", ""), 6); // empty newKey
+  bad(() => doc.renameKey("t", "x", "a\nb"), 6); // control byte
+  bad(() => doc.renameKey("a..b", "x", "q"), 6); // malformed path
+  assert.equal(doc.emitPreserving(), src);
+  assert.equal(dumpDoc(doc), canon);
+  assert.throws(() => doc.renameKey("t", 1, "q"), TypeError);
+  assert.throws(() => doc.renameKey("t", "x", 1), TypeError);
+  assert.throws(() => doc.renameKey(null, "x", "q"), TypeError);
+});
+
+test("CST: removeTable drops a section subtree (#86)", () => {
+  const src =
+    "# top comment\n" +
+    "title = 1\n" +
+    "\n" +
+    "[keep]\n" +
+    "k = 1\n" +
+    "\n" +
+    "[drop]\n" +
+    "x = 1  # gone\n" +
+    "\n" +
+    "[drop.sub]\n" +
+    "y = 2\n" +
+    "\n" +
+    "[keep2]\n" +
+    "z = 3\n";
+  const doc = loadsDoc(src);
+  doc.removeTable("drop");
+  const out = doc.emitPreserving();
+  // the section's statements and descendant statements go whole-line;
+  // standalone comments and blank lines stay
+  assert.equal(out,
+    "# top comment\n" +
+    "title = 1\n" +
+    "\n" +
+    "[keep]\n" +
+    "k = 1\n" +
+    "\n" +
+    "\n" +
+    "\n" +
+    "[keep2]\n" +
+    "z = 3\n");
+  assert.equal(doc.get("drop"), undefined);
+  assert.equal(doc.get("keep.k"), 1);
+  const canon = dumpDoc(doc);
+  const reparsed = loadsDoc(out);
+  assert.equal(dumpDoc(reparsed), canon);
+
+  // array-of-tables: one indexed element, or the whole [[..]] section
+  const aot = "top = 1\n[[items]]\nsku = \"A\"\n[[items]]\nsku = \"B\"\n[tail]\nz = 9\n";
+  let d = loadsDoc(aot);
+  d.removeTable("items.1");
+  assert.equal(d.emitPreserving(),
+    'top = 1\n[[items]]\nsku = "A"\n[tail]\nz = 9\n');
+  assert.equal(d.get("items.0.sku"), "A");
+  d = loadsDoc(aot);
+  d.removeTable("items");
+  assert.equal(d.emitPreserving(), "top = 1\n[tail]\nz = 9\n");
+  assert.equal(d.get("items"), undefined);
+
+  // rejections
+  const bad = (fn, status) =>
+    assert.throws(fn, (e) => e instanceof Error && e.status === status);
+  d = loadsDoc("[a.b]\nc = 1\n[t]\ninl = { y = 1 }\n");
+  const canon2 = dumpDoc(d);
+  bad(() => d.removeTable(""), 6); // the root is not a section
+  bad(() => d.removeTable("a"), 6); // implicit parent: no header
+  bad(() => d.removeTable("t.inl"), 6); // inline table
+  bad(() => d.removeTable("t.inl.y"), 6); // scalar
+  bad(() => d.removeTable("nope"), 7); // absent path
+  assert.equal(d.emitPreserving(), "[a.b]\nc = 1\n[t]\ninl = { y = 1 }\n");
+  assert.equal(dumpDoc(d), canon2);
+  d.removeTable("a.b");
+  bad(() => d.removeTable("a.b"), 7); // removal is not idempotent
+  assert.throws(() => d.removeTable(1), TypeError);
+});
+
+test("validate(toml, options): strictToml10 uses the strict grammar (#86)", () => {
+  const strictOnly = [
+    's = "\\e"\n',
+    's = "\\x41"\n',
+    "t = 07:32\n",
+    "x = { a = 1, }\n",
+    "x = { a = 1,\n  b = 2 }\n",
+  ];
+  for (const src of strictOnly) {
+    assert.deepEqual(validate(src), [], src);
+    const diags = validate(src, { strictToml10: true });
+    assert.equal(diags.length, 1, src);
+    assert.equal(diags[0].line, 1, src);
+    assert.equal(diags[0].status, 2, src);
+    assert.ok(diags[0].message.length > 0, src);
+  }
+  assert.deepEqual(validate("a = 1\n[t]\nb = 2\n", { strictToml10: true }),
+                   []);
+  // every strict diagnostic is collected, in source order
+  const multi = validate('a = "\\e"\nb = 2\nc = 07:32\n',
+                         { strictToml10: true });
+  assert.deepEqual(multi.map((d) => d.line), [1, 3]);
+  assert.deepEqual(validate('a = "\\e"\nb = 2\nc = 07:32\n'), []);
+  // options are validated like loads/dump options
+  assert.throws(() => validate("a = 1\n", 42), TypeError);
+  assert.throws(() => validate("a = 1\n", { exact: "yes" }), TypeError);
+  assert.throws(() => validate(42), TypeError);
+  assert.deepEqual(validate("a = 1\n", { strictToml10: false, exact: true }),
+                   []);
+});

@@ -25,16 +25,20 @@ teptris.validate("a = 1\nb =\n");     // → every parse error [{status,line,col
 teptris.engineVersion();              // → the libteptris inside
 ```
 
-Tooling face on the retained document (`loadsDoc`, engine 0.3.40/0.3.41):
+Tooling face on the retained document (`loadsDoc`, engine 0.3.40–0.3.42):
 
 ```js
 const doc = teptris.loadsDoc(src);    // retained engine document (single slot)
 doc.sourcemap();                      // → [{kind,start,end,line,column,key,keyStart,keyEnd,valueStart,valueEnd}]
-doc.span("serve.port");               // → [valueStart, valueEnd] | null
+doc.span("serve.port");               // → [start, end] | null (header span for [table]/[[aot]])
+doc.get("serve.port");                // → 8080 | undefined (natural shapes, TOML path)
+doc.get("items.0.sku");               // → "A" (indices on arrays and arrays of tables)
 doc.setValue("serve.port", "9090");   // CST edit: only the value's bytes move
 doc.tableSet("serve", "host", "'x'"); // set or insert a key in a table ("" = root)
 doc.tableRemove("serve", "port");     // remove a key (its whole line goes)
 doc.arrayAppend("serve.hosts", "'y'");// append one array element
+doc.renameKey("serve", "host", "hostname"); // rename a key in place
+doc.removeTable("serve");             // remove a [table] / [[array-of-tables]] section
 doc.emitPreserving();                 // → the original bytes with only the edits
 ```
 
@@ -67,30 +71,50 @@ emits as an integer literal, but JSON numbers cannot carry `BigInt` (or
 int/float distinctions) through `JSON.parse`, so BigInt in an exact tree
 does not round-trip through JSON.
 
-**Tooling surface (engine 0.3.40/0.3.41):**
+**Tooling surface (engine 0.3.40–0.3.42):**
 
+- **Path lookup** (`doc.get(path)`, engine 0.3.42) — the value at a TOML
+  path in the natural shapes of `loads()` (real numbers, booleans,
+  RFC 3339 datetime strings, arrays, objects; non-finite floats as
+  `null`), or `undefined` when the path does not resolve; a malformed
+  path throws an `Error` carrying `.status`. The engine owns the path
+  grammar: bare keys, basic strings with TOML escapes decoded, literal
+  strings, and 0-based decimal indices on arrays and arrays of tables
+  (`items.0.sku`); whitespace around components and dots is ignored.
+  `get` always returns natural shapes — document handles carry no
+  `exact` option.
 - **Source-map spans** (`doc.sourcemap()`, `doc.span(path)`) — byte-exact
   statement spans over the retained document's source: one entry per
   key/value line, `[table]` / `[[array-of-tables]]` header and comment
   (full-line or trailing), in source order, with 1-based line/column and
-  the key/value byte spans. `doc.span(path)` resolves a dotted path to
-  its value span under the same textual path rules as `edit()`.
-- **Multi-error diagnostics** (`validate(toml)`) — every error the
-  statement-recovery pass confirms, in source order, as
+  the key/value byte spans. `doc.span(path)` resolves the path through
+  the engine lookup and returns the statement that directly defines the
+  node: a key/value statement's value bytes, or a `[table]` /
+  `[[array-of-tables]]` header statement's bytes (array-indexed paths
+  like `items.0.sku` resolve); `null` when the path does not resolve or
+  the node has no statement of its own.
+- **Multi-error diagnostics** (`validate(toml, options)`) — every error
+  the statement-recovery pass confirms, in source order, as
   `{status,line,column,message,span}`; `[]` for a valid document.
-  `loads`/`loadsDoc` keep throwing the first error.
+  `options.strictToml10` applies the strict TOML 1.0 grammar exactly as
+  `loads` does. `loads`/`loadsDoc` keep throwing the first error.
 - **CST format-preserving edits** on the `loadsDoc` handle — `setValue`,
-  `tableSet`, `tableRemove`, `arrayAppend` mutate the DOM and mark what
-  changed; `emitPreserving()` writes the original bytes back for every
-  statement a mutator did not touch (comments, blank lines, indentation,
-  spacing around `=`, trailing comments and CRLF endings survive). Paths
-  are dotted TOML key components (bare or quoted — `"a.b"`, `'k'`) from
-  the document root; the empty string `""` addresses the root table for
-  `tableSet`/`tableRemove`. A rejected edit (bad value text, a section
-  target, a missing path) throws an `Error` with `.status` and leaves the
-  document untouched. `[[array-of-tables]]` elements are not addressed by
-  path (a path resolving to an array is a section for the value/table
-  ops and is rejected by `arrayAppend`).
+  `tableSet`, `tableRemove`, `arrayAppend`, `renameKey`, `removeTable`
+  mutate the DOM and mark what changed; `emitPreserving()` writes the
+  original bytes back for every statement a mutator did not touch
+  (comments, blank lines, indentation, spacing around `=`, trailing
+  comments and CRLF endings survive). Paths use the engine path lookup
+  above (array indices included); the empty string `""` addresses the
+  root table for `tableSet`/`tableRemove`. `renameKey(tablePath, key,
+  newKey)` keeps the value and the line's other bytes (the new name
+  takes its canonical spelling); `removeTable(path)` drops a `[table]`
+  or `[[array-of-tables]]` section (or one `items.0` element) with its
+  whole subtree. A rejected edit (bad value text, a section target, a
+  missing path, a key collision) throws an `Error` with `.status` and
+  leaves the document untouched. `[[array-of-tables]]` elements are not
+  addressed by value/table ops through the array itself (a path
+  resolving to an array is a section and is rejected by `arrayAppend`),
+  but their elements are addressable by index (`items.0.sku`).
 
 The handle is single-slot: a later `loadsDoc` replaces the held document
 and invalidates the earlier handle.
