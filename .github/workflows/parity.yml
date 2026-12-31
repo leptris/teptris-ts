@@ -1,0 +1,28 @@
+# binding-surface-parity — the org-level engine-surface parity report for
+# teptris-ts (leptris/.github#10, docs/binding-surface-parity.md).
+#
+# Calls the shared reusable workflow; this repo's row in
+# binding_surface_parity.py names the engine headers, the declaration
+# source and the fast-path face. Starts report-only: record the gap set
+# into .github/binding-surface-baseline.json, then flip report_only to
+# false.
+name: binding-surface-parity
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    permissions:
+      contents: read
+    uses: leptris/.github/.github/workflows/binding-surface-parity.yml@main
+    with:
+      binding: teptris-ts
+      engine_ref: v0.3.42
+      report_only: true
