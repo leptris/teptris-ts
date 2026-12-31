@@ -1,0 +1,24 @@
+{
+  "bindings": {
+    "teptris-ts": {
+      "missing": [
+        "teptris_builder_open_inline_array",
+        "teptris_document_emit_ex",
+        "teptris_document_emit_json",
+        "teptris_flatten_free",
+        "teptris_node_lookup",
+        "teptris_node_table_get",
+        "teptris_parse_batch",
+        "teptris_plan_abi_version",
+        "teptris_plan_row_kind_at",
+        "teptris_schema_compile_ex",
+        "teptris_schema_validate_doc",
+        "teptris_sourcemap_find",
+        "teptris_version_string",
+        "teptris_writer_new_ex"
+      ],
+      "stale": [],
+      "arity": {}
+    }
+  }
+}

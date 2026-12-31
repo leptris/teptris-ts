@@ -17,4 +17,5 @@ jobs:
     with:
       binding: teptris-ts
       engine_ref: v0.3.42
-      report_only: true
+      report_only: false
+      baseline: .github/binding-surface-baseline.json
