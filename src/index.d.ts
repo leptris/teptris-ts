@@ -347,4 +347,10 @@ export function init(): Promise<TeptrisApi>;
  *  instantiation, browser bundlers with special wasm loading). */
 export function initApi(mod: unknown): TeptrisApi;
 
+/** The libteptris engine version of the shipped wasm build — the
+ *  package-level accessor named by leptris-runtime.toml
+ *  ([ts].engine_version_fn); the same string as the API's
+ *  engineVersion(). */
+export function engineVersion(): Promise<string>;
+
 export default init;

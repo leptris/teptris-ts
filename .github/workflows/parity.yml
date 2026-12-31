@@ -1,0 +1,20 @@
+name: binding-surface-parity
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    permissions:
+      contents: read
+    uses: leptris/.github/.github/workflows/binding-surface-parity.yml@main
+    with:
+      binding: teptris-ts
+      engine_ref: v0.3.42
+      report_only: true

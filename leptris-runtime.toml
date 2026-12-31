@@ -1,0 +1,13 @@
+# leptris-runtime.toml — the runtime SSOT (docs/runtime-native-release.md)
+# Every matrix, engine pin, emsdk version and version check in the
+# release train is derived from this file by leptris/.github's plan job.
+engine_repo = "teptris/teptris"
+engine_version = "0.3.42"
+package_version = "0.3.51"          # == package.json version
+runtime = "ts"
+
+[ts]
+node = ["20", "22", "24"]           # the CI/smoke matrix; 24 = publish node
+emsdk = "3.1.74"
+os = ["ubuntu-latest", "macos-latest", "windows-latest"]
+engine_version_fn = "engineVersion" # the package's engine-version named export

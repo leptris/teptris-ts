@@ -1288,4 +1288,15 @@ export async function init() {
   return initApi(mod);
 }
 
+// The package-level engine-version accessor named by leptris-runtime.toml
+// ([ts].engine_version_fn): consumers (and the registry smoke) call it
+// straight off the package namespace. Same string as the API's
+// engineVersion(); the engine is instantiated once and cached.
+let engineVersionPromise = null;
+
+export async function engineVersion() {
+  engineVersionPromise ??= init().then((api) => api.engineVersion());
+  return engineVersionPromise;
+}
+
 export default init;

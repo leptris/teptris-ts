@@ -1,0 +1,25 @@
+name: wasm-smoke
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Published version to smoke (default: latest on npm)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    uses: leptris/.github/.github/workflows/npm-wasm-smoke.yml@main
+    with:
+      version: ${{ inputs.version || '' }}
+      ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+    secrets: inherit

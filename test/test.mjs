@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import initModule from "../dist/teptris.mjs";
-import teptrisInit, { init, initApi } from "../src/index.js";
+import teptrisInit, { init, initApi, engineVersion as engineVersionExport } from "../src/index.js";
 
 // the consumer path: init() loads + instantiates + wraps
 const { loads, dump, dumpJson, planBuild, planWalk, planFree,
@@ -94,6 +94,12 @@ test("dumpJson rejects non-table roots like dump", () => {
 
 test("engineVersion reports", () => {
   assert.match(engineVersion(), /^\d+\.\d+\./);
+});
+
+test("the package-level engineVersion() export reports the same version", async () => {
+  const v = await engineVersionExport();
+  assert.match(v, /^\d+\.\d+\./);
+  assert.equal(v, engineVersion());
 });
 
 test("planWalk materializes only planned keys", () => {
