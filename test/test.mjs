@@ -335,6 +335,84 @@ test("2^63-1-shaped numbers take the float path (the literal rounds)", () => {
   assert.equal(dump({ a: 9223372036854775807 }), "a = 9.223372036854776e18\n");
 });
 
+// ---- fused dump encoder: retained scratch / key cache / reentrancy --
+
+test("dump after a rejected value leaves the encoder clean", () => {
+  // a failed dump must reset depth/busy/scratch state for the next call
+  for (const bad of [{ a: null }, { a: 9223372036854775808n },
+                     { a: [1, null] }, { a: undefined }]) {
+    assert.throws(() => dump(bad));
+  }
+  assert.equal(dump({ a: 1 }), "a = 1\n");
+  assert.equal(dump({ a: { b: [1, 2] } }), "[a]\nb = [1, 2]\n");
+  let deep = { v: 1 };
+  for (let i = 0; i < 600; i++) deep = { n: deep };
+  assert.throws(() => dump(deep), /nesting too deep/);
+  assert.equal(dump({ ok: true }), "ok = true\n");
+});
+
+test("a getter that calls dump re-enters cleanly", () => {
+  let inner;
+  const obj = {
+    x: 1,
+    get a() {
+      inner = dump({ z: 9, get w() { return { q: "r" }; } });
+      return [1, 2];
+    },
+  };
+  assert.equal(dump(obj), "x = 1\na = [1, 2]\n");
+  assert.equal(inner, "z = 9\n[w]\nq = 'r'\n");
+  // the outer encode continues normally afterwards
+  assert.equal(dump({ a: 1 }), "a = 1\n");
+});
+
+test("repeated keyed rows dump identically across sizes (key cache + scratch)", () => {
+  const rows = [];
+  for (let i = 0; i < 40; i++) {
+    rows.push({
+      id: i,
+      name: `User ${i}`,
+      email: `user${i}@example.com`,
+      created_at: "2023-01-02T10:00:00Z",
+      profile: { age: 20 + i, city: `City ${i}` },
+    });
+  }
+  const big = { users: rows };
+  const first = dump(big);
+  assert.ok(first.startsWith(
+    "[[users]]\nid = 0\nname = 'User 0'\nemail = 'user0@example.com'\n" +
+    "created_at = 2023-01-02T10:00:00Z\n[users.profile]\nage = 20\ncity = 'City 0'\n"));
+  assert.ok(first.endsWith("age = 59\ncity = 'City 39'\n"));
+  assert.equal(first.split("[[users]]\n").length - 1, 40);
+  // a small doc between two big ones reuses the grown scratch without drift
+  assert.equal(dump({ a: 1 }), "a = 1\n");
+  assert.equal(dump(big), first);
+  assert.equal(dump({ a: 1 }), "a = 1\n");
+  // exact mode keeps the BigInt / float split through the same encoder
+  const ex = { rows: [{ id: 1n, f: 1, s: "2023-01-02T10:00:00Z" }] };
+  assert.equal(dump(ex, { exact: true }),
+    "[[rows]]\nid = 1\nf = 1.0\ns = 2023-01-02T10:00:00Z\n");
+});
+
+test("unicode keys and long strings (native encoder path) round-trip", () => {
+  const longVal = "x".repeat(40) + "日本語" + "🙂".repeat(3);
+  const obj = {
+    "ключ": { "日本語のキー": longVal },
+    short: "abc",
+    long: "é".repeat(20),
+    surrogate: "a\uD800b",
+  };
+  const text = dump(obj);
+  assert.equal(text,
+    "short = 'abc'\nlong = '" + "é".repeat(20) + "'\n" +
+    "surrogate = 'a\uFFFDb'\n['ключ']\n" +
+    "'日本語のキー' = '" + longVal + "'\n");
+  assert.deepEqual(loads(text), {
+    short: "abc", long: "é".repeat(20), surrogate: "a\uFFFDb",
+    "ключ": { "日本語のキー": longVal },
+  });
+});
+
 // ---- exact numeric model (teptris-ts#87): loads/dump `exact` option --
 
 test("exact loads: TOML integers become BigInt across the int64 range (#87)", () => {
