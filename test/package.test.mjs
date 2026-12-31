@@ -53,13 +53,14 @@ test("a fresh consumer can install and use the package", () => {
         { cwd: consumer });
     const script = `
       import assert from "node:assert/strict";
-      const { init } = await import("teptris");
+      const { init, engineVersion: engineVersionExport } = await import("teptris");
       const t = await init();
       const doc = t.loads('title = "pkg"\\npi = 3.5\\nat = 2026-10-09T12:00:00Z\\n');
       assert.equal(doc.title, "pkg");
       assert.deepEqual(t.loads(t.dump(doc)), doc);
       assert.deepEqual(JSON.parse(t.dumpJson(doc)), doc);
       assert.match(t.engineVersion(), /^\\d+\\.\\d+\\./);
+      assert.equal(await engineVersionExport(), t.engineVersion());
       console.log("TARBALL-CONSUMER-OK");
     `;
     writeFileSync(join(consumer, "check.mjs"), script);

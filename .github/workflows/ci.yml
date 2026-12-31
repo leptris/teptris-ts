@@ -1,82 +1,91 @@
+# ci — the teptris-ts repo-specific lanes.
+#
+# The SSOT node x os build/test matrix and the release rehearsal run in
+# the shared org train: release-dryrun.yml calls
+# leptris/.github npm-wasm-release.yml with publish: false on PRs, and
+# release.yml publishes. This file keeps the lanes that are NOT part of
+# the shared contract:
+#   - browser-smoke: the wasm module in headless chrome
+#   - differential:  teptris vs smol-toml over the checked-in corpus
+#   - js-tier:       the report-only benchmark tier
+# The engine pin, emsdk and node version come from leptris-runtime.toml
+# (docs/runtime-native-release.md) — nothing is inlined here.
 name: ci
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
-  build-test:
-    name: node ${{ matrix.node }} (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [20, 22]
+  # One reader of the runtime SSOT for the repo-local lanes below.
+  ssot:
+    name: read the runtime SSOT
+    runs-on: ubuntu-latest
+    outputs:
+      engine_repo: ${{ steps.read.outputs.engine_repo }}
+      engine_tag: ${{ steps.read.outputs.engine_tag }}
+      emsdk: ${{ steps.read.outputs.emsdk }}
+      node: ${{ steps.read.outputs.node }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          repository: leptris/teptris
-          path: teptris
-          ref: v0.3.42
-      - uses: mymindstorm/setup-emsdk@v16
-        with:
-          version: 3.1.74
-      - name: Build (zero-warning gate)
+          python-version: '3.12'
+      - name: Read leptris-runtime.toml
+        id: read
         shell: bash
         run: |
-          set -o pipefail
-          ./build.sh 2>&1 | tee build.log
-          # The wasm32 build is the only lane that compiles the engine with
-          # 32-bit size_t/uintptr_t — warnings there are real portability
-          # bugs (truncated 64-bit constants, UB shifts), not noise.
-          ! grep -q "warning:" build.log || {
-            echo "::error::emcc emitted warnings — wasm32 portability class"
-            exit 1
-          }
-        env:
-          ENGINESRC: ${{ github.workspace }}/teptris/src
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ matrix.node }}
-      - run: npm install --no-audit --no-fund
-      - run: npm test
-      - name: Binding differential vs smol-toml
-        run: node scripts/diff_smol.mjs test/corpus
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+          with open("leptris-runtime.toml", "rb") as f:
+              ssot = tomllib.load(f)
+          ts = ssot["ts"]
+          print(f"engine_repo={ssot['engine_repo']}")
+          print(f"engine_tag=v{ssot['engine_version']}")
+          print(f"emsdk={ts['emsdk']}")
+          print(f"node={max(ts['node'], key=int)}")
+          PY
 
   browser-smoke:
     name: browser smoke (headless chrome)
+    needs: ssot
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout engine repository
+      - name: Check out the engine at the SSOT tag
         uses: actions/checkout@v7
         with:
-          repository: leptris/teptris
-          ref: v0.3.42
-          path: teptris
+          repository: ${{ needs.ssot.outputs.engine_repo }}
+          ref: ${{ needs.ssot.outputs.engine_tag }}
+          path: engine
+          persist-credentials: false
       - uses: mymindstorm/setup-emsdk@v16
         with:
-          version: 3.1.74
+          version: ${{ needs.ssot.outputs.emsdk }}
       - name: Build the module
         shell: bash
         run: bash build.sh
         env:
-          ENGINESRC: ${{ github.workspace }}/teptris/src
+          ENGINESRC: ${{ github.workspace }}/engine/src
       - name: Serve and drive headless chrome
         shell: bash
         run: |
+          set -euo pipefail
           python3 -m http.server 8099 --bind 127.0.0.1 >/dev/null 2>&1 &
           SRV=$!
           sleep 1
           for _ in $(seq 1 20); do
-            DOM=$(google-chrome --headless=new --disable-gpu --no-sandbox               --dump-dom http://127.0.0.1:8099/test/browser.html 2>/dev/null || true)
+            DOM=$(google-chrome --headless=new --disable-gpu --no-sandbox --dump-dom http://127.0.0.1:8099/test/browser.html 2>/dev/null || true)
             case "$DOM" in
               *WASM-BROWSER-OK*) echo "$DOM" | grep -o "WASM-BROWSER-OK [0-9.]*"; kill $SRV; exit 0;;
               *WASM-BROWSER-FAIL*) echo "$DOM"; kill $SRV; exit 1;;
@@ -85,33 +94,33 @@ jobs:
           done
           echo "browser smoke: no verdict within timeout"; kill $SRV; exit 1
 
-  # JS tier: teptris (wasm) vs the JS ecosystem's parsers — report
-  # only, no gate (runner noise; the family referee limit applies).
-  js-tier:
-    name: js tier bench (report only)
+  differential:
+    name: binding differential vs smol-toml
+    needs: ssot
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Checkout libteptris (the C core)
+      - name: Check out the engine at the SSOT tag
         uses: actions/checkout@v7
         with:
-          repository: leptris/teptris
-          path: teptris-engine
+          repository: ${{ needs.ssot.outputs.engine_repo }}
+          ref: ${{ needs.ssot.outputs.engine_tag }}
+          path: engine
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: "22"
-      # Same pin as the matrix: an unpinned emsdk deprecates
-      # -s WASM_BIGINT=1, and 3.1.74 still needs that flag (it
-      # defaults OFF; i64 exports reject BigInt without it).
+          node-version: ${{ needs.ssot.outputs.node }}
       - uses: mymindstorm/setup-emsdk@v16
         with:
-          version: 3.1.74
-      - run: npm install --no-audit --no-fund
-      - name: Build (zero-warning gate)
+          version: ${{ needs.ssot.outputs.emsdk }}
+      - name: Build the wasm module (zero-warning gate)
         shell: bash
+        env:
+          ENGINESRC: ${{ github.workspace }}/engine/src
         run: |
+          set -euo pipefail
           set -o pipefail
-          ./build.sh 2>&1 | tee build.log
+          bash build.sh 2>&1 | tee build.log
           # The wasm32 build is the only lane that compiles the engine with
           # 32-bit size_t/uintptr_t — warnings there are real portability
           # bugs (truncated 64-bit constants, UB shifts), not noise.
@@ -119,8 +128,47 @@ jobs:
             echo "::error::emcc emitted warnings — wasm32 portability class"
             exit 1
           }
+      - run: npm install --no-audit --no-fund
+      - name: Binding differential vs smol-toml
+        run: node scripts/diff_smol.mjs test/corpus
+
+  # JS tier: teptris (wasm) vs the JS ecosystem's parsers — report
+  # only, no gate (runner noise; the family referee limit applies).
+  js-tier:
+    name: js tier bench (report only)
+    needs: ssot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check out the engine at the SSOT tag
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.ssot.outputs.engine_repo }}
+          ref: ${{ needs.ssot.outputs.engine_tag }}
+          path: engine
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ needs.ssot.outputs.node }}
+      - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: ${{ needs.ssot.outputs.emsdk }}
+      - run: npm install --no-audit --no-fund
+      - name: Build the wasm module (zero-warning gate)
+        shell: bash
         env:
-          ENGINESRC: ${{ github.workspace }}/teptris-engine/src
-      - run: python3 teptris-engine/scripts/gen_bench_corpus.py corpus
+          ENGINESRC: ${{ github.workspace }}/engine/src
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          bash build.sh 2>&1 | tee build.log
+          # The wasm32 build is the only lane that compiles the engine with
+          # 32-bit size_t/uintptr_t — warnings there are real portability
+          # bugs (truncated 64-bit constants, UB shifts), not noise.
+          ! grep -q "warning:" build.log || {
+            echo "::error::emcc emitted warnings — wasm32 portability class"
+            exit 1
+          }
+      - run: python3 engine/scripts/gen_bench_corpus.py corpus
       - run: node benchmark/js_tier.mjs corpus 20
       - run: node benchmark/native_tier.mjs corpus 40
