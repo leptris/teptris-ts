@@ -99,10 +99,6 @@ const I64_MAX_BIG = 9223372036854775807n;
 const DATETIME_CHARS = /^[0-9Tt: .+Zz-]*$/;
 const utf8 = new TextDecoder("utf-8");
 const utf8enc = new TextEncoder();
-function maybeRfc3339(v) {
-  const c0 = v.charCodeAt(0);
-  return c0 >= 48 && c0 <= 57 && DATETIME_CHARS.test(v);
-}
 
 // options validation shared by loads/dump: absent/null is the default,
 // anything else must be an object and `exact` (when present) a boolean.
@@ -373,16 +369,366 @@ export function initApi(mod) {
   }
 
   function readOut(ptr) {
-    // explicit length: the emit buffer is not NUL-terminated for us,
-    // and a full strlen scan over the output is measurable
-    const out = UTF8ToString(ptr, mod._teptris_wasm_toml_len());
+    // explicit length: the emit buffer is not NUL-terminated for us;
+    // decode exactly len bytes (emscripten's UTF8ToString first scans
+    // for a NUL in a JS byte loop - measurable on the unoptimized tier)
+    const len = mod._teptris_wasm_toml_len();
+    const out = utf8.decode(mod.HEAPU8.subarray(ptr, ptr + len));
     mod._teptris_wasm_free(ptr);
     return out;
   }
 
   // Fused dumps: the object tree is encoded ONCE into a writer
-  // op-stream (Uint8Array), then a single crossing builds the TOML
-  // text - no per-value builder calls, no DOM, no second walk.
+  // op-stream, then a single crossing builds the TOML text - no
+  // per-value builder calls, no DOM, no second walk. The op-stream is
+  // written straight into a retained wasm-heap scratch (grown on
+  // demand, kept across calls): no per-call JS buffer allocation and
+  // no copy across the boundary.
+  //
+  // The encoder state lives in per-instance closure variables, not in
+  // per-call closures: the serialbench harness measures dump at 3
+  // warmup + 1..10 iterations, so the first calls run in V8's
+  // unoptimized tiers, where per-call closure creation, deep call
+  // chains and per-char ASCII loops dominated the small/medium
+  // generation timings. Keys are cached as encoded op records (they
+  // repeat across array-of-tables rows), and strings of 12+ code units
+  // take the native TextEncoder fast path.
+  let encN = 0;
+  let encBuf = null;
+  let encDv = null;
+  let encCap = 0;
+  let encPtr = 0;
+  let encExact = false;
+  let encDepth = 0;
+  let encLocal = false;
+  let encBusy = false;
+  let dumpPtr = 0;
+  let dumpCap = 0;
+  let dumpView = null;
+  let dumpDv = null;
+  let dumpHeapBuf = null;
+  const encKeyCache = new Map();
+
+  const I32_MIN = -2147483648, I32_MAX = 2147483647;
+  const NULL_ERR = "null/undefined cannot round-trip through TOML (nan/inf parse to null in loads() and cannot re-enter)";
+  const DEEP_ERR = "nesting too deep (> 512)";
+
+  function encGrow(need) {
+    let cap = encCap * 2;
+    const want = encN + need;
+    while (want > cap) cap *= 2;
+    if (encLocal) {
+      const nb = new Uint8Array(cap);
+      nb.set(encBuf.subarray(0, encN));
+      encBuf = nb;
+      encDv = new DataView(nb.buffer);
+      encCap = cap;
+      return;
+    }
+    const ptr = mod._teptris_wasm_alloc(cap);
+    if (ptr === 0) throw new Error("dump scratch allocation failed");
+    const n = encN, old = encPtr;
+    // malloc may have grown memory: read HEAPU8 fresh; old content
+    // stays at `old` across growth (wasm offsets are stable)
+    mod.HEAPU8.copyWithin(ptr, old, old + n);
+    mod._teptris_wasm_free(old);
+    dumpPtr = ptr;
+    dumpCap = cap;
+    const hb = mod.HEAPU8.buffer;
+    dumpHeapBuf = hb;
+    dumpView = new Uint8Array(hb, ptr, cap);
+    dumpDv = new DataView(hb, ptr, cap);
+    encPtr = ptr;
+    encCap = cap;
+    encBuf = dumpView;
+    encDv = dumpDv;
+  }
+
+  function encByte(c) {
+    if (encN >= encBuf.length) encGrow(1);
+    encBuf[encN++] = c;
+  }
+
+  // W_KEY: op 1, u8 klen, UTF-8 key bytes. The whole record is cached
+  // per key string (keys repeat across rows); a miss is encoded once.
+  function encKey(k) {
+    let rec = encKeyCache.get(k);
+    if (rec === undefined) {
+      const bytes = utf8enc.encode(k);
+      rec = new Uint8Array(2 + bytes.length);
+      rec[0] = 1;
+      rec[1] = bytes.length; /* u8: same truncation as the inline path */
+      rec.set(bytes, 2);
+      if (bytes.length <= 64 && encKeyCache.size < 512) {
+        encKeyCache.set(k, rec);
+      }
+    }
+    const len = rec.length;
+    if (encN + len > encBuf.length) encGrow(len);
+    encBuf.set(rec, encN);
+    encN += len;
+  }
+
+  // W_STRING / W_DATETIME_TEXT body: op, u32 byte length, UTF-8 bytes
+  function encString(v) {
+    // RFC 3339-SHAPED strings re-enter as datetimes. The literal rides
+    // as raw TEXT (writer op 0x0F, engine 0.3.27) and the ENGINE
+    // parses it at op decode - the JS regex field extraction is gone
+    // from the hot path. Output stays byte-identical: the writer
+    // emits canonical datetime text from the parsed fields. A
+    // shape-valid, calendar-invalid literal (2026-02-30) errors
+    // loudly instead of re-entering as invalid TOML.
+    const c0 = v.charCodeAt(0);
+    const op = (c0 >= 48 && c0 <= 57 && DATETIME_CHARS.test(v) &&
+                RFC3339.test(v)) ? 15 : 2;
+    const len = v.length;
+    if (encN + 5 + len * 3 > encBuf.length) encGrow(5 + len * 3);
+    const buf = encBuf;
+    let n = encN;
+    buf[n++] = op;
+    let blen;
+    if (len >= 12) {
+      // native encoder: one call beats the per-char JS loop in the
+      // unoptimized tiers (and handles non-ASCII in the same step);
+      // short strings stay on the ASCII fast loop, which is faster in
+      // the optimized tier than encodeInto's per-call view allocation
+      blen = utf8enc.encodeInto(v, buf.subarray(n + 4)).written;
+    } else {
+      let ascii = true;
+      for (let i = 0; i < len; i++) {
+        const c = v.charCodeAt(i);
+        if (c > 127) { ascii = false; break; }
+        buf[n + 4 + i] = c;
+      }
+      if (ascii) blen = len;
+      else blen = utf8enc.encodeInto(v, buf.subarray(n + 4)).written;
+    }
+    encDv.setUint32(n, blen, true);
+    encN = n + 4 + blen;
+  }
+
+  // keyless numeric value: the integer op only for numbers the int64
+  // op can carry EXACTLY (Number.isInteger alone is true for 1e21 and
+  // for loads-rounded values past i64max, and setBigInt64 silently
+  // WRAPS out-of-range values); -0.0 must keep its sign, so it goes
+  // to the float path too. Under `exact` a Number is ALWAYS a float.
+  function encNumber(v) {
+    if (encN + 9 > encBuf.length) encGrow(9);
+    const buf = encBuf, dv = encDv;
+    let n = encN;
+    if (!encExact && !Object.is(v, -0) && Number.isInteger(v) &&
+        v >= -I64_BOUND && v < I64_BOUND) {
+      buf[n++] = 3;
+      if (v >= I32_MIN && v <= I32_MAX) {
+        dv.setInt32(n, v, true);
+        dv.setInt32(n + 4, v < 0 ? -1 : 0, true);
+      } else {
+        dv.setBigInt64(n, BigInt(v), true);
+      }
+    } else {
+      buf[n++] = 4;
+      dv.setFloat64(n, v, true);
+    }
+    encN = n + 8;
+  }
+
+  function encBigint(v) {
+    // exact-tree integers reach the writer path; outside int64 the
+    // writer would silently truncate
+    if (v < I64_MIN_BIG || v > I64_MAX_BIG) {
+      throw new Error(`bigint out of int64 range: ${v}`);
+    }
+    if (encN + 9 > encBuf.length) encGrow(9);
+    encBuf[encN] = 3;
+    encDv.setBigInt64(encN + 1, v, true);
+    encN += 9;
+  }
+
+  // W_DATETIME record is value-only (the key op precedes it)
+  function encDatetime(dt) {
+    if (encN + 27 > encBuf.length) encGrow(27);
+    const buf = encBuf, dv = encDv;
+    let n = encN;
+    buf[n++] = 7;
+    buf[n++] = dt.kind;
+    const y = dt.year;
+    if (y >= I32_MIN && y <= I32_MAX) {
+      dv.setInt32(n, y, true);
+      dv.setInt32(n + 4, y < 0 ? -1 : 0, true);
+    } else {
+      dv.setBigInt64(n, BigInt(y), true);
+    }
+    n += 8;
+    buf[n++] = dt.month;
+    buf[n++] = dt.day;
+    buf[n++] = dt.hour;
+    buf[n++] = dt.minute;
+    buf[n++] = dt.second;
+    dv.setUint32(n, dt.nanosecond, true);
+    n += 4;
+    const off = dt.offset_seconds;
+    if (off >= I32_MIN && off <= I32_MAX) {
+      dv.setInt32(n, off, true);
+      dv.setInt32(n + 4, off < 0 ? -1 : 0, true);
+    } else {
+      dv.setBigInt64(n, BigInt(off), true);
+    }
+    encN = n + 8;
+  }
+
+  function isAotElement(x) {
+    return x !== null && typeof x === "object" &&
+      !Array.isArray(x) && !(x instanceof Date);
+  }
+
+  function isScalarVal(v) {
+    return v !== null && (typeof v !== "object" || v instanceof Date);
+  }
+
+  // array-element scalar (no key): number and boolean are handled by
+  // the array loops before reaching here
+  function encScalarNoKey(v, tv) {
+    if (tv === "string") { encString(v); return; }
+    if (tv === "bigint") { encBigint(v); return; }
+    if (tv === "number") { encNumber(v); return; }
+    if (tv === "boolean") { encByte(v ? 6 : 5); return; }
+    if (v instanceof Date) { encDatetime(dateToDt(v)); return; }
+    throw new Error(NULL_ERR);
+  }
+
+  // one inline array value (op 0x09 .. 0x0C)
+  function encInlineArray(v) {
+    encByte(9);
+    const len = v.length;
+    for (let i = 0; i < len; i++) {
+      const el = v[i];
+      const et = typeof el;
+      if (et === "number") encNumber(el);
+      else if (et === "boolean") encByte(el ? 6 : 5);
+      else encArrayVal(el);
+    }
+    encByte(0x0C);
+  }
+
+  function encArrayVal(el) {
+    const at = typeof el;
+    if (at === "number") { encNumber(el); return; }
+    if (at === "boolean") { encByte(el ? 6 : 5); return; }
+    if (isScalarVal(el)) { encScalarNoKey(el, at); return; }
+    if (Array.isArray(el)) {
+      if (++encDepth > 512) throw new Error(DEEP_ERR);
+      try {
+        encByte(9);
+        const len = el.length;
+        for (let i = 0; i < len; i++) {
+          const x = el[i];
+          const xt = typeof x;
+          if (xt === "number") encNumber(x);
+          else if (xt === "boolean") encByte(x ? 6 : 5);
+          else encArrayVal(x);
+        }
+        encByte(0x0C);
+      } finally {
+        encDepth--;
+      }
+      return;
+    }
+    if (el === null || el === undefined) throw new Error(NULL_ERR);
+    encByte(0x0B);
+    encMembers(el, true);
+    encByte(0x0C);
+  }
+
+  // A TOML table's members: scalars emit immediately in key order,
+  // then inline arrays, then tables / AoTs (canonical order the
+  // writer enforces - no key may follow a section header). One
+  // classification pass; container values and kinds are kept in
+  // parallel arrays so nothing is re-read or re-tested.
+  function encMembers(o, inline) {
+    if (++encDepth > 512) throw new Error(DEEP_ERR);
+    try {
+      const keys = Object.keys(o);
+      const nkeys = keys.length;
+      let ckeys = null, cvals = null, ckinds = null, nc = 0;
+      for (let i = 0; i < nkeys; i++) {
+        const k = keys[i];
+        const v = o[k];
+        const tv = typeof v;
+        if (tv === "string") {
+          encKey(k);
+          encString(v);
+        } else if (tv === "number") {
+          encKey(k);
+          encNumber(v);
+        } else if (tv === "boolean") {
+          encKey(k);
+          encByte(v ? 6 : 5);
+        } else if (tv === "bigint") {
+          encKey(k);
+          encBigint(v);
+        } else if (tv === "object" && v !== null && v instanceof Date) {
+          encKey(k);
+          encDatetime(dateToDt(v));
+        } else {
+          if (ckeys === null) { ckeys = []; cvals = []; ckinds = []; }
+          ckeys[nc] = k;
+          cvals[nc] = v;
+          ckinds[nc] = (tv === "object" && Array.isArray(v))
+            ? ((!inline && v.length > 0 && v.every(isAotElement)) ? 2 : 1)
+            : 0;
+          nc++;
+        }
+      }
+      if (nc > 0) {
+        if (!inline) {
+          // Pass 1b (section context): inline arrays emit before any
+          // table section opens (the engine writer is inside a section
+          // once a header is written). Inline context keeps insertion
+          // order: no section state.
+          for (let i = 0; i < nc; i++) {
+            if (ckinds[i] === 1) {
+              encKey(ckeys[i]);
+              encInlineArray(cvals[i]);
+            }
+          }
+        }
+        for (let i = 0; i < nc; i++) {
+          const kind = ckinds[i];
+          if (kind === 1) {
+            if (inline) {
+              encKey(ckeys[i]);
+              encInlineArray(cvals[i]);
+            }
+            continue;
+          }
+          const k = ckeys[i], v = cvals[i];
+          if (v === null || v === undefined) throw new Error(NULL_ERR);
+          if (kind === 2) {
+            // AoT: element bodies are EXPLICIT (each element opens
+            // with the section op); nested tables promote to
+            // [path.sub] sections
+            encKey(k);
+            encByte(0x0A);
+            const len = v.length;
+            for (let j = 0; j < len; j++) {
+              encByte(8);
+              encMembers(v[j], false);
+              encByte(0x0C);
+            }
+            encByte(0x0C);
+          } else {
+            encKey(k);
+            encByte(inline ? 0x0B : 0x08);
+            encMembers(v, inline);
+            encByte(0x0C);
+          }
+        }
+      }
+    } finally {
+      encDepth--;
+    }
+  }
+
   function dump(obj, options) {
     if (obj === null || typeof obj !== "object" || Array.isArray(obj)) {
       throw new TypeError("dump expects a table object (TOML roots are tables)");
@@ -390,403 +736,58 @@ export function initApi(mod) {
     const opts = readOptions(options, "dump");
     const exact = opts.exact === true;
 
-    let buf = new Uint8Array(1 << 16);
-    let n = 0;
-    let dv = new DataView(buf.buffer);
-    const ensure = (k) => {
-      if (n + k <= buf.length) return;
-      let cap = buf.length * 2;
-      while (n + k > cap) cap *= 2;
-      const nb = new Uint8Array(cap);
-      nb.set(buf.subarray(0, n));
-      buf = nb;
-      dv = new DataView(buf.buffer);
-    };
-    const byte = (c) => { ensure(1); buf[n++] = c; };
-    const u32 = (v) => {
-      ensure(4);
-      dv.setUint32(n, v, true);
-      n += 4;
-    };
-    const i64 = (v) => {
-      ensure(8);
-      // bigint payloads (exact-int64 trees, small values included) must
-      // not reach setInt32's ToNumber conversion - that throws
-      if (typeof v === "bigint") {
-        dv.setBigInt64(n, v, true);
-      } else if (v >= -2147483648 && v <= 2147483647) {
-        dv.setInt32(n, v, true);
-        dv.setInt32(n + 4, v < 0 ? -1 : 0, true);
+    // a getter with side effects can re-enter dump mid-encode: save
+    // this call's state and encode the nested tree in a private buffer
+    const sN = encN, sBuf = encBuf, sDv = encDv, sCap = encCap, sPtr = encPtr;
+    const sExact = encExact, sDepth = encDepth, sLocal = encLocal, busy = encBusy;
+    encBusy = true;
+    try {
+      if (!busy) {
+        if (dumpCap === 0) {
+          dumpCap = 4096;
+          dumpPtr = mod._teptris_wasm_alloc(dumpCap);
+        }
+        const hb = mod.HEAPU8.buffer;
+        if (dumpHeapBuf !== hb) {
+          dumpHeapBuf = hb;
+          dumpView = new Uint8Array(hb, dumpPtr, dumpCap);
+          dumpDv = new DataView(hb, dumpPtr, dumpCap);
+        }
+        encBuf = dumpView;
+        encDv = dumpDv;
+        encCap = dumpCap;
+        encPtr = dumpPtr;
+        encLocal = false;
       } else {
-        dv.setBigInt64(n, BigInt(v), true);
+        const lb = new Uint8Array(1024);
+        encBuf = lb;
+        encDv = new DataView(lb.buffer);
+        encCap = 1024;
+        encPtr = 0;
+        encLocal = true;
       }
-      n += 8;
-    };
-    const f64 = (d) => {
-      ensure(8);
-      dv.setFloat64(n, d, true);
-      n += 8;
-    };
-    const wkey = (k) => {
-      ensure(2 + k.length * 3);
-      buf[n++] = 1;
-      // ASCII fast path: keys are tiny, so TextEncoder.encodeInto's
-      // per-call view allocation costs more than the copy itself;
-      // non-ASCII falls back to encodeInto (overwrites from offset 1)
-      let ascii = true;
-      for (let i = 0; i < k.length; i++) {
-        const c = k.charCodeAt(i);
-        if (c > 127) { ascii = false; break; }
-        buf[n + 1 + i] = c;
+      encN = 0;
+      encExact = exact;
+      encDepth = 0;
+      encMembers(obj, false);
+      encByte(0);
+      let ptr = encPtr;
+      const n = encN;
+      if (encLocal) {
+        ptr = mod._teptris_wasm_alloc(n);
+        mod.HEAPU8.set(encBuf.subarray(0, n), ptr);
       }
-      if (ascii) {
-        buf[n] = k.length;
-        n += 1 + k.length;
-      } else {
-        const { written } = utf8enc.encodeInto(k, buf.subarray(n + 1));
-        buf[n] = written;
-        n += 1 + written;
+      const status = mod._teptris_wasm_dump_ops(ptr, n);
+      if (encLocal) mod._teptris_wasm_free(ptr);
+      if (status !== 0) {
+        throw new Error(`dump failed (status ${status}): ${
+          UTF8ToString(mod._teptris_wasm_last_error())}`);
       }
-    };
-    // the datetime record is value-only (the key op precedes it)
-    const writeDatetime = (k, dt) => {
-      if (k !== null) wkey(k);
-      ensure(27);
-      buf[n++] = 7;
-      buf[n++] = dt.kind;
-      i64(dt.year);
-      buf[n++] = dt.month; buf[n++] = dt.day; buf[n++] = dt.hour;
-      buf[n++] = dt.minute; buf[n++] = dt.second;
-      u32(dt.nanosecond);
-      i64(dt.offset_seconds);
-    };
-    const scalar = (k, v) => {
-      // array ELEMENTS carry no key op (writer grammar v0.3.11): the
-      // old klen-0 marker is now a genuine empty key
-      if (v instanceof Date) {
-        writeDatetime(k, dateToDt(v));
-        return;
-      }
-      // HOT PATH: keyed int/bool scalars (the mega-flat shapes are
-      // exactly this) - ONE growth check for key + value together,
-      // wkey inlined, direct DataView writes. The profiled dump cost
-      // was 91% JS walk: per-byte closure calls dominated.
-      if (k !== null && typeof v === "number") {
-        /* keyed number: int OR float in one growth check — the flat
-         * shapes (scalar_int AND scalar_float) are exactly this, and
-         * the float side was paying wkey/byte/f64 closure hops plus
-         * the generic type cascade per key */
-        const isInt = !exact && !Object.is(v, -0) && Number.isInteger(v) &&
-          v >= -I64_BOUND && v < I64_BOUND;
-        ensure(4 + k.length * 3 + 9);
-        buf[n++] = 1; /* the KEY op */
-        let ascii = true;
-        for (let i = 0; i < k.length; i++) {
-          const c = k.charCodeAt(i);
-          if (c > 127) { ascii = false; break; }
-          buf[n + 1 + i] = c;
-        }
-        if (ascii) {
-          buf[n] = k.length; n += 1 + k.length;
-        } else {
-          const { written } = utf8enc.encodeInto(k, buf.subarray(n + 1));
-          buf[n] = written; n += 1 + written;
-        }
-        if (isInt) {
-          buf[n++] = 3;
-          if (v >= -2147483648 && v <= 2147483647) {
-            dv.setInt32(n, v, true);
-            dv.setInt32(n + 4, v < 0 ? -1 : 0, true);
-          } else {
-            dv.setBigInt64(n, BigInt(v), true);
-          }
-        } else {
-          buf[n++] = 4;
-          dv.setFloat64(n, v, true);
-        }
-        n += 8;
-        return;
-      }
-      if (k !== null && typeof v === "boolean") {
-        ensure(3 + k.length * 3 + 1);
-        buf[n++] = 1; /* the KEY op */
-        let ascii = true;
-        for (let i = 0; i < k.length; i++) {
-          const c = k.charCodeAt(i);
-          if (c > 127) { ascii = false; break; }
-          buf[n + 1 + i] = c;
-        }
-        if (ascii) {
-          buf[n] = k.length; n += 1 + k.length;
-        } else {
-          const { written } = utf8enc.encodeInto(k, buf.subarray(n + 1));
-          buf[n] = written; n += 1 + written;
-        }
-        buf[n++] = v ? 6 : 5;
-        return;
-      }
-      if (k !== null) wkey(k);
-      if (typeof v === "boolean") { byte(v ? 6 : 5); return; }
-      if (typeof v === "number") {
-        // the integer path only for numbers the int64 op can carry
-        // EXACTLY: Number.isInteger alone is true for 1e21 and for
-        // loads-rounded values past i64max, and setBigInt64 silently
-        // WRAPS out-of-range values (9223372036854775807 dumped as
-        // INT64_MIN); -0.0 must keep its sign, so it goes to the
-        // float path too. Under `exact` a Number is ALWAYS a float.
-        if (!exact && Object.is(v, -0)) { byte(4); f64(v); return; }
-        if (!exact && Number.isInteger(v) &&
-            v >= -I64_BOUND && v < I64_BOUND) { byte(3); i64(v); return; }
-        byte(4); f64(v);
-        return;
-      }
-      if (typeof v === "bigint") {
-        if (v < I64_MIN_BIG || v > I64_MAX_BIG) {
-          throw new Error(`bigint out of int64 range: ${v}`);
-        }
-        byte(3); i64(v); return;
-      }
-      if (typeof v === "string") {
-        // RFC 3339-SHAPED strings re-enter as datetimes. The literal
-        // rides as raw TEXT (writer op 0x0F, engine 0.3.27) and the
-        // ENGINE parses it at op decode - the JS regex field
-        // extraction is gone from the hot path (datetime_heavy was
-        // parseDateTime-bound). Output stays byte-identical: the
-        // writer emits canonical datetime text from the parsed
-        // fields. A shape-valid, calendar-invalid literal (2026-02-30)
-        // now errors loudly instead of re-entering as invalid TOML.
-        if (maybeRfc3339(v) && RFC3339.test(v)) {
-          ensure(5 + v.length * 3);
-          buf[n++] = 15; /* W_DATETIME_TEXT */
-          let ascii = true;
-          for (let i = 0; i < v.length; i++) {
-            const c = v.charCodeAt(i);
-            if (c > 127) { ascii = false; break; }
-            buf[n + 4 + i] = c;
-          }
-          if (ascii) {
-            dv.setUint32(n, v.length, true);
-            n += 4 + v.length;
-          } else {
-            const { written } = utf8enc.encodeInto(v, buf.subarray(n + 4));
-            dv.setUint32(n, written, true);
-            n += 4 + written;
-          }
-          return;
-        }
-        ensure(5 + v.length * 3);
-        buf[n++] = 2;
-        let ascii = true;
-        for (let i = 0; i < v.length; i++) {
-          const c = v.charCodeAt(i);
-          if (c > 127) { ascii = false; break; }
-          buf[n + 4 + i] = c;
-        }
-        if (ascii) {
-          dv.setUint32(n, v.length, true);
-          n += 4 + v.length;
-        } else {
-          const { written } = utf8enc.encodeInto(v, buf.subarray(n + 4));
-          dv.setUint32(n, written, true);
-          n += 4 + written;
-        }
-        return;
-      }
-      throw new Error("null/undefined cannot round-trip through TOML (nan/inf parse to null in loads() and cannot re-enter)");
-    };
-    const isScalar = (v) =>
-      v !== null && (typeof v !== "object" || Array.isArray(v) === false &&
-        (typeof v === "string" || typeof v === "number" ||
-         typeof v === "boolean" || typeof v === "bigint")) ||
-      v instanceof Date;
-    let depth = 0;
-    // one inline array value (op 0x09 .. 0x0C): shared by the
-    // section-level pass (before any table header) and the inline
-    // context (array elements, insertion order)
-    const emitInlineArray = (v) => {
-      byte(0x09);
-      for (let ai = 0; ai < v.length; ai++) {
-        const el = v[ai];
-        const et = typeof el;
-        if (et === "number") {
-          if (n + 9 > buf.length) ensure(9);
-          if (!exact && !Object.is(el, -0) && Number.isInteger(el) &&
-              el >= -I64_BOUND && el < I64_BOUND) {
-            buf[n++] = 3;
-            if (el >= -2147483648 && el <= 2147483647) {
-              dv.setInt32(n, el, true);
-              dv.setInt32(n + 4, el < 0 ? -1 : 0, true);
-            } else {
-              dv.setBigInt64(n, BigInt(el), true);
-            }
-          } else {
-            buf[n++] = 4;
-            dv.setFloat64(n, el, true);
-          }
-          n += 8;
-        } else if (et === "boolean") {
-          if (n + 1 > buf.length) ensure(1);
-          buf[n++] = el ? 6 : 5;
-        } else {
-          arrayVal(el);
-        }
-      }
-      byte(0x0C);
-    };
-    const members = (o, inline) => {
-      // name the engine's 512 ceiling: without this the JS stack
-      // RangeErrors somewhere host-opaque (ruby's binding names it)
-      if (++depth > 512) {
-        throw new Error("nesting too deep (> 512)");
-      }
-      try {
-      const keys = Object.keys(o);
-      // ONE pass: scalars emit immediately (canonical order - scalar
-      // ops precede table ops per table); container keys collect and
-      // walk after. The inlined type test replaces the per-key
-      // isScalar closure call x2 the two-pass structure paid.
-      const containers = [];
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i], v = o[k];
-        const tv = typeof v;
-        if (v instanceof Date ||
-            (v !== null && (tv === "string" || tv === "number" ||
-                            tv === "boolean" || tv === "bigint"))) {
-          scalar(k, v);
-        } else {
-          containers.push(k);
-        }
-      }
-      // Pass 1b (section context): inline arrays emit before any
-      // table section opens. Once a table header (0x08) is written
-      // the engine writer is inside that section, so a later
-      // root-level array op is TEPTRIS_ERR_STATE (teptris-ts#84) —
-      // the teptris-rs enc_table_scalars ordering: non-AoT arrays
-      // with the scalars, tables and AoTs after. Inline context
-      // (array elements) keeps insertion order: no section state.
-      if (!inline) {
-        for (let i = 0; i < containers.length; i++) {
-          const k = containers[i];
-          const v = o[k];
-          if (!Array.isArray(v)) continue;
-          const aot = v.length > 0 && v.every(
-            (x) => x !== null && typeof x === "object" &&
-              !Array.isArray(x) && !(x instanceof Date));
-          if (aot) continue;
-          wkey(k);
-          emitInlineArray(v);
-        }
-      }
-      for (let i = 0; i < containers.length; i++) {
-        const k = containers[i];
-        const v = o[k];
-        if (v === null || v === undefined) {
-          throw new Error("null/undefined cannot round-trip through TOML (nan/inf parse to null in loads() and cannot re-enter)");
-        }
-        if (Array.isArray(v)) {
-          const aot = v.length > 0 && !inline && v.every(
-            (x) => x !== null && typeof x === "object" &&
-              !Array.isArray(x) && !(x instanceof Date));
-          if (!aot) {
-            if (!inline) continue; /* emitted with the scalars above */
-            wkey(k);
-            emitInlineArray(v);
-            continue;
-          }
-          // element bodies are EXPLICIT (the element opens with the
-          // section op): nested tables promote to [path.sub]
-          // sections, matching the engine's canonical emitter - a
-          // true inline context (mixed-array elements) still passes
-          // true via arrayVal
-          wkey(k);
-          byte(0x0A);
-          for (const el of v) { byte(8); members(el, false); byte(0x0C); }
-          byte(0x0C);
-        } else {
-          wkey(k);
-          byte(inline ? 0x0B : 0x08);
-          members(v, inline);
-          byte(0x0C);
-        }
-      }
-      } finally { depth--; }
-    };
-    const arrayVal = (el) => {
-      const at = typeof el;
-      if (at === "number") {
-        /* array elements carry no key: the mega-array shape writes
-         * the op + 8 bytes directly instead of the scalar cascade */
-        ensure(9);
-        if (!exact && !Object.is(el, -0) && Number.isInteger(el) &&
-            el >= -I64_BOUND && el < I64_BOUND) {
-          buf[n++] = 3;
-          if (el >= -2147483648 && el <= 2147483647) {
-            dv.setInt32(n, el, true);
-            dv.setInt32(n + 4, el < 0 ? -1 : 0, true);
-          } else {
-            dv.setBigInt64(n, BigInt(el), true);
-          }
-        } else {
-          buf[n++] = 4;
-          dv.setFloat64(n, el, true);
-        }
-        n += 8;
-        return;
-      }
-      if (at === "boolean") { ensure(1); buf[n++] = el ? 6 : 5; return; }
-      if (isScalar(el)) { scalar(null, el); return; }
-      if (Array.isArray(el)) {
-        if (++depth > 512) throw new Error("nesting too deep (> 512)");
-        try {
-        byte(0x09);
-        for (let ai = 0; ai < el.length; ai++) {
-          const x = el[ai];
-          const xt = typeof x;
-          if (xt === "number") {
-            if (n + 9 > buf.length) ensure(9);
-            if (!exact && !Object.is(x, -0) && Number.isInteger(x) &&
-                x >= -I64_BOUND && x < I64_BOUND) {
-              buf[n++] = 3;
-              if (x >= -2147483648 && x <= 2147483647) {
-                dv.setInt32(n, x, true);
-                dv.setInt32(n + 4, x < 0 ? -1 : 0, true);
-              } else {
-                dv.setBigInt64(n, BigInt(x), true);
-              }
-            } else {
-              buf[n++] = 4;
-              dv.setFloat64(n, x, true);
-            }
-            n += 8;
-          } else if (xt === "boolean") {
-            if (n + 1 > buf.length) ensure(1);
-            buf[n++] = x ? 6 : 5;
-          } else {
-            arrayVal(x);
-          }
-        }
-        byte(0x0C);
-        } finally { depth--; }
-        return;
-      }
-      if (el === null || el === undefined) {
-        throw new Error("null/undefined cannot round-trip through TOML (nan/inf parse to null in loads() and cannot re-enter)");
-      }
-      byte(0x0B);
-      members(el, true);
-      byte(0x0C);
-    };
-    members(obj, false);
-    byte(0x00);
-    const ptr = mod._teptris_wasm_alloc(n);
-    mod.HEAPU8.set(buf.subarray(0, n), ptr);
-    const st = mod._teptris_wasm_dump_ops(ptr, n);
-    mod._teptris_wasm_free(ptr);
-    if (st !== 0) {
-      throw new Error(`dump failed (status ${st}): ${
-        UTF8ToString(mod._teptris_wasm_last_error())}`);
+      return readOut(mod._teptris_wasm_toml());
+    } finally {
+      encN = sN; encBuf = sBuf; encDv = sDv; encCap = sCap; encPtr = sPtr;
+      encExact = sExact; encDepth = sDepth; encLocal = sLocal; encBusy = busy;
     }
-    return readOut(mod._teptris_wasm_toml());
   }
 
   // Natural JSON (engine 0.3.0): real numbers, booleans, RFC 3339
