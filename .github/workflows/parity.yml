@@ -16,6 +16,6 @@ jobs:
     uses: leptris/.github/.github/workflows/binding-surface-parity.yml@main
     with:
       binding: teptris-ts
-      engine_ref: v0.3.44
+      engine_ref: v0.3.45
       report_only: false
       baseline: .github/binding-surface-baseline.json
