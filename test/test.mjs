@@ -797,7 +797,7 @@ test("the taplo parity surface rides engine 0.3.21", async () => {
 });
 
 
-test("the SOTA surface rides engine 0.3.22", () => {
+test("the schema surface rides engine 0.3.22", () => {
   // the cousin rule: allOf siblings do not share annotations
   const cousin = compileSchema(
     '{"allOf":[{"properties":{"a":{}}},{"unevaluatedProperties":false}]}'
