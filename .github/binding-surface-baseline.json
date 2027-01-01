@@ -15,6 +15,7 @@
         "teptris_schema_validate_doc",
         "teptris_sourcemap_find",
         "teptris_version_string",
+        "teptris_writer_drain",
         "teptris_writer_new_ex"
       ],
       "stale": [],
