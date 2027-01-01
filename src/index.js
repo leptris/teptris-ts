@@ -102,8 +102,11 @@ const utf8enc = new TextEncoder();
 
 // options validation shared by loads/dump: absent/null is the default,
 // anything else must be an object and `exact` (when present) a boolean.
+// The default is one shared frozen-in-practice object: the per-call {}
+// literal was an allocation on every loads()/dump() (small-document path).
+const DEFAULT_OPTIONS = Object.freeze({});
 function readOptions(options, name) {
-  if (options === undefined || options === null) return {};
+  if (options === undefined || options === null) return DEFAULT_OPTIONS;
   if (typeof options !== "object" || Array.isArray(options)) {
     throw new TypeError(`${name} options must be an object`);
   }
@@ -302,6 +305,39 @@ import createModule from "../dist/teptris.mjs";
 export function initApi(mod) {
   const { UTF8ToString, stringToUTF8, lengthBytesUTF8 } = mod;
 
+  // Persistent input scratch for loads(): one wasm-heap buffer grown on
+  // demand, with its Uint8Array view cached until wasm memory grows. It
+  // removes the per-call emscripten alloc/free pair and HEAPU8.subarray
+  // view from the loads crossing (the serialbench harness makes only 3
+  // warmup + 10 timed calls, so per-call work in the unoptimized tiers
+  // counts). A re-entrant call (not reachable today) keeps the old
+  // per-call copy.
+  let scratchPtr = 0;
+  let scratchCap = 0;
+  let scratchView = null;
+  let scratchHeap = null;
+  let scratchBusy = false;
+
+  function encodeInput(s) {
+    const need = s.length * 3 + 4;
+    if (scratchCap < need) {
+      let cap = scratchCap ? scratchCap * 2 : 4096;
+      while (cap < need) cap *= 2;
+      const np = mod._teptris_wasm_alloc(cap);
+      if (np === 0) throw new Error("loads scratch allocation failed");
+      if (scratchPtr !== 0) mod._teptris_wasm_free(scratchPtr);
+      scratchPtr = np;
+      scratchCap = cap;
+      scratchView = null;
+    }
+    const hb = mod.HEAPU8.buffer;
+    if (scratchHeap !== hb || scratchView === null) {
+      scratchHeap = hb;
+      scratchView = new Uint8Array(hb, scratchPtr, scratchCap);
+    }
+    return utf8Encoder.encodeInto(s, scratchView).written;
+  }
+
   function loads(toml, options) {
     if (typeof toml !== "string") {
       throw new TypeError("loads expects a string");
@@ -309,11 +345,32 @@ export function initApi(mod) {
     const opts = readOptions(options, "loads");
     const strict = !!opts.strictToml10;
     const exact = opts.exact === true;
-    const { ptr, len } = cstrLen(mod, toml);
+    let ptr, len;
+    const pooled = !scratchBusy;
+    if (pooled) {
+      scratchBusy = true;
+      try {
+        len = encodeInput(toml);
+      } catch (e) {
+        scratchBusy = false;
+        throw e;
+      }
+      ptr = scratchPtr;
+    } else {
+      const r = cstrLen(mod, toml);
+      ptr = r.ptr;
+      len = r.len;
+    }
     const st = exact
       ? mod._teptris_wasm_load_exact(ptr, len, strict ? 1 : 0)
       : strict ? mod._teptris_wasm_load_ex(ptr, len, 1)
                : mod._teptris_wasm_load(ptr, len);
+    // the input bytes are consumed by the load call (the document is
+    // freed inside it), so the scratch is reusable again before the
+    // JSON decode / error formatting below — no try/finally frame on
+    // the hot path (the unoptimized tier pays for it)
+    if (pooled) scratchBusy = false;
+    else freeCstr(mod, ptr);
     let value = null, error = null;
     if (st === 0) {
       const jptr = mod._teptris_wasm_json();
@@ -339,7 +396,6 @@ export function initApi(mod) {
         status: st,
       };
     }
-    freeCstr(mod, ptr);
     if (error) {
       const e = new Error(
         `${error.message} (line ${error.line}, column ${error.column})`);
