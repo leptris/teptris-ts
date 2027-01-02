@@ -2,8 +2,8 @@
 # Every matrix, engine pin, emsdk version and version check in the
 # release train is derived from this file by leptris/.github's plan job.
 engine_repo = "leptris/teptris"
-engine_version = "0.3.45"
-package_version = "0.3.54"          # == package.json version
+engine_version = "0.3.46"
+package_version = "0.3.55"          # == package.json version
 runtime = "ts"
 
 [ts]
